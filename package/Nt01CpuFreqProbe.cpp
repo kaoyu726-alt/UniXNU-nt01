@@ -697,7 +697,9 @@ extern "C" uint32_t nt01_rpmh_irq_update(uintptr_t address, uint32_t mask, uint3
     return before;
 }
 
-extern "C" int nt01_power_mode(void) {
+// Keep the CPU probe accessor distinct from the Wi-Fi power-policy state
+// variable exported as `nt01_power_mode`.
+extern "C" int nt01_cpu_power_mode(void) {
     return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
 }
 
