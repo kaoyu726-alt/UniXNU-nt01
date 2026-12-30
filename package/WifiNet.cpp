@@ -716,7 +716,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(gPower ? 1 : 0); nt01_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6] = {}; bool next = rq.req_val != 0; if (rq.req_data && rq.req_len) { if (copy_in(rq, in, sizeof in)) return EFAULT; next = rq.req_len >= sizeof(uint32_t) * 3 ? (in[2] != 0) : (in[0] != 0); } const uint32_t requested = next ? 1u : 0u; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", requested, raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", requested); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(gPower ? 1 : 0); nt01_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
