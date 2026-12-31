@@ -22,6 +22,9 @@
 #define NT01_PARAM_HW_EP_MF         0x08001017u
 #define NT01_PARAM_FRAME_SIZE_FACTOR 0x08001018u
 #define NT01_PARAM_TDM_INTF         0x0800101Bu
+#define NT01_PARAM_TDM_LANE         0x0800106Au
+#define NT01_PARAM_HW_INTF_CLK      0x0800113Cu
+#define NT01_PARAM_HW_EP_POWER_MODE 0x08001176u
 #define NT01_CONTAINER_GC           0x0B001001u
 #define NT01_MEDIA_PCM              0x09001000u
 #define NT01_PERF_LOW_LATENCY       2u
@@ -37,6 +40,8 @@
 #define NT01_TDM_SECONDARY          1u
 #define NT01_TDM_SYNC_SRC_INTERNAL  1u
 #define NT01_TDM_LONG_SYNC_MODE     1u
+#define NT01_TDM_LANE_MASK          1u
+#define NT01_TDM_CLK_FREQ           6144000u
 #define NT01_INTERLEAVED            1u
 #define NT01_DEINTERLEAVED_UNPACKED 3u
 
@@ -216,6 +221,24 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
     put16(&w, 0u);                      /* reserved = 0 */
     param_end(&w, at);
 
+    /* PARAM_ID_TDM_LANE_CFG (0x0800106A) - param_id_tdm_lane_cfg_t { u16 lane_mask; u16 reserved; }:
+     * explicitly enable physical lane 0 only (GPIO124 / i2s1_data1). The earlier bug sent
+     * put32(2) here which decoded as lane_mask=2 (lane 1) and disabled the only wired lane. */
+    at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_LANE);
+    put16(&w, NT01_TDM_LANE_MASK);
+    put16(&w, 0u);
+    param_end(&w, at);
+
+    /* PARAM_ID_HW_INTF_CLK_CFG (0x0800113C) - param_id_hw_intf_clk_cfg_t
+     * { clock_id=HW_INTF_CLK_ID_DEFAULT(0), clock_freq=48000*4*32=6144000 Hz,
+     *   clock_attri=0, clock_root=0 }: request the TDM bit clock explicitly. */
+    at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_HW_INTF_CLK);
+    put32(&w, 0u);
+    put32(&w, NT01_TDM_CLK_FREQ);
+    put32(&w, 0u);
+    put32(&w, 0u);
+    param_end(&w, at);
+
     at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_HW_EP_MF);
     put32(&w, NT01_AR_RATE);
     put16(&w, NT01_AR_TDM_BITS);
@@ -225,6 +248,11 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
 
     at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_FRAME_SIZE_FACTOR);
     put32(&w, 1);
+    param_end(&w, at);
+
+    /* PARAM_ID_HW_EP_POWER_MODE_CFG (0x08001176): power_mode = 0 (active, no LPI). */
+    at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0u);
     param_end(&w, at);
 
     cmd_payload_end(&w, cmd);

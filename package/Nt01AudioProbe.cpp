@@ -121,6 +121,7 @@ struct AudioState {
     uint64_t lastProgressMs, lastStatusMs, idleSinceMs, lastRetryMs, lastOutWriteChangeMs, lastOutWrittenSeen, outputStartMs;
     uint64_t lastDonePeriods;
     uint32_t graphFailCount, pendingAnchorSet, bufsPrepared;
+    uint32_t tdmPinCfg[3], tdmPinOnes[3], tdmPinSamples;
     uint64_t pendingAnchor, spfNextRetryMs;
 
     // Control flags (written only via __atomic from sysctls / UserClient).
@@ -391,7 +392,22 @@ void setupTdmPins() {
     for (unsigned i = 0u; i < 3u; ++i) {
         const uint32_t off = (pins[i] - 120u) * 0x1000u;
         wr32(g.tlmmTdm.va, off, (1u << 2u) | (3u << 6u));  // func 1, 8 mA (DT active), pull disable
+        g.tdmPinCfg[i] = rd32(g.tlmmTdm.va, off) & 0xffffu;
     }
+}
+
+// Burst-sample TLMM GPIO_IN/IO (+4) for SCK/WS/DOUT 64 times while a tone is playing:
+// bit0 = actual pad level. Mix of 0 and 1 means the pin is toggling (BCLK/WS alive).
+void sampleTdmPins() {
+    if (!g.tlmmTdm.va) return;
+    const uint32_t pins[3] = {NT01_TDM_SCK_GPIO, NT01_TDM_WS_GPIO, NT01_TDM_DOUT_GPIO};
+    for (unsigned i = 0u; i < 3u; ++i) {
+        const uint32_t off = ((pins[i] - 120u) * 0x1000u) + 4u;
+        uint32_t ones = 0u;
+        for (unsigned n = 0u; n < 64u; ++n) ones += rd32(g.tlmmTdm.va, off) & 1u;
+        g.tdmPinOnes[i] = ones;
+    }
+    g.tdmPinSamples = 64u;
 }
 
 unsigned smmuAddrBits(unsigned code) {
@@ -993,6 +1009,7 @@ void pumpSpeaker() {
             if (!submitPeriod(g.nextSeqId, 0ull, false, false)) break;
             g.nextSeqId += 1u;
             g.idleSinceMs = nowMs();
+            sampleTdmPins();
             continue;
         }
 
@@ -1270,7 +1287,8 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              "s3=%04x i0=%04x i1=%04x i2=%04x i3=%04x chUp=%u adSt=%d spf=%u "
              "go=%u gr=%u h=%x step=%u gSt=%x serr=%x sm=%x snt=%u "
              "dn=%u fl=%u we=%u os=%u rs=%u tls=%u pk=%u ie=%u "
-             "ierr=%x urx=%u tn=%u rm=%u gn=%u cbW=%llu cbR=%llu",
+             "ierr=%x urx=%u tn=%u rm=%u gn=%u cbW=%llu cbR=%llu "
+             "pcfg=%04x/%04x/%04x pone=%u/%u/%u pns=%u",
              (unsigned)__atomic_load_n(&gAudioMode, __ATOMIC_RELAXED),
              (int)__atomic_load_n(&nt01_audio_stats[0], __ATOMIC_RELAXED),
              (unsigned)g.i2cReady,
@@ -1317,7 +1335,10 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              (unsigned)__atomic_load_n(&g.slotRightMask, __ATOMIC_RELAXED),
              (unsigned)__atomic_load_n(&g.gainPct, __ATOMIC_RELAXED),
              (unsigned long long)(g.cb ? __atomic_load_n(&g.cb->out_written, __ATOMIC_RELAXED) : 0ull),
-             (unsigned long long)(g.cb ? __atomic_load_n(&g.cb->out_read_frame, __ATOMIC_RELAXED) : 0ull));
+             (unsigned long long)(g.cb ? __atomic_load_n(&g.cb->out_read_frame, __ATOMIC_RELAXED) : 0ull),
+             (unsigned)g.tdmPinCfg[0], (unsigned)g.tdmPinCfg[1], (unsigned)g.tdmPinCfg[2],
+             (unsigned)g.tdmPinOnes[0], (unsigned)g.tdmPinOnes[1], (unsigned)g.tdmPinOnes[2],
+             (unsigned)g.tdmPinSamples);
     (void)oid;
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
