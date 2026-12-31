@@ -266,6 +266,14 @@ int drain_disconnect() {
   disconnect_user();
   return wait_teardown();
 }
+void wait_power_transition(bool enabled) {
+  for (unsigned waited = 0; waited < 3000; waited += 10) {
+    nw_wifi_status current; nw_wifi_status_get(&current);
+    if (enabled ? current.state != NW_STA_OFF : current.state == NW_STA_OFF) return;
+    nt01_wifi_wake(); IOSleep(10);
+  }
+  log(4, "wifi-net: radio %s transition did not settle", enabled ? "on" : "off");
+}
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
   if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) gLinkSuppressed = false;
@@ -304,6 +312,7 @@ void on_connect_done(int result) {
   }
 }
 void on_link_lost(int reason) {
+  if (!gPower || gLinkSuppressed) { log(6, "wifi-net: ignore late link lost while radio is off/suppressed: %d", reason); return; }
   log(6, "wifi-net: link lost: reason %d", reason);
   gAssocResult = kAssocFailed;
   post_link_down(true, reason);
@@ -716,7 +725,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6] = {}; bool next = rq.req_val != 0; if (rq.req_data && rq.req_len) { if (copy_in(rq, in, sizeof in)) return EFAULT; next = rq.req_len >= sizeof(uint32_t) * 3 ? (in[2] != 0) : (in[0] != 0); } const uint32_t requested = next ? 1u : 0u; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", requested, raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", requested); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(gPower ? 1 : 0); nt01_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6] = {}; bool next = rq.req_val != 0; if (rq.req_data && rq.req_len) { if (copy_in(rq, in, sizeof in)) return EFAULT; next = rq.req_val != 0 || (rq.req_len >= sizeof(uint32_t) * 3 ? (in[2] != 0) : (in[0] != 0)); } const uint32_t requested = next ? 1u : 0u; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", requested, raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; gLinkSuppressed = false; memset(&gAir, 0, sizeof gAir); gLastPsScanMs = 0; gScanCursor = 0; gResultsShown = 0; __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); if (gCachedScan) thread_call_cancel(gCachedScan); log(6, "wifi-net: power set %u", requested); if (!gPower) disconnect_user(); nw_wifi_power(gPower); wait_power_transition(gPower); if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(gPower ? 1 : 0); nt01_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -859,7 +868,7 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower: { nw_wifi_status raw; nw_wifi_status_get(&raw); w[0] = 1; w[1] = 1; w[2] = gPower && raw.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24); }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
