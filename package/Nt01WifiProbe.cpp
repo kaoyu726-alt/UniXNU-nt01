@@ -29,6 +29,9 @@ int nt01_wifi_runtime_start(void);
 // [5] parf_base, [6] rails_ok_cnt, [7] clocks_mask, [8] phy_status, [9] ltssm,
 // [10] root_id, [11] bar0, [12] mhi_ver, [13] bhi_off, [14] bhi_ee, [15] attempts
 volatile uint32_t nt01_wifi_stats[16];
+extern volatile uint32_t nt01_wifi_rt_stats[16];
+extern volatile uint32_t nt01_wifi_uc_stats[12];
+extern volatile uint32_t nt01_wifi_net_stats[12];
 }
 
 namespace {
@@ -75,9 +78,12 @@ volatile uint32_t gStarted;
 volatile uint32_t gWifiMode;
 
 int wifiDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    char buf[280];
+    char buf[512];
     snprintf(buf, sizeof(buf),
-             "STEP=%u ATT=%u RAILS=%u CLK=%X PHY=%X ROOT=%08X LTSSM=%X EP=%08X BAR=%08X MHI=%08X BHI=%X EE=%X OWN=%X",
+             "STEP=%u ATT=%u RAILS=%u CLK=%X PHY=%X ROOT=%08X LTSSM=%X EP=%08X BAR=%08X MHI=%08X BHI=%X EE=%X OWN=%X "
+             "RT=%u/%d@%u NW=%u/S%u/B%u/SC%u/C%u:%u SMMU=%06X/FSR=%X DMA=%uK/F%u FW=%u/AD%u/EE%X "
+             "UC=%u/O%u:%u/LR%X/R%u:%u/NP%u/UT%08X/UR%X/IT%u/IR%X/IF%u "
+             "PW=%u/%u/%u/S%u/G%u/REQ%u/RC%u/L%u/V%u/I2%u/W%u/SC%u",
              static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[0], __ATOMIC_RELAXED)),
              static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[15], __ATOMIC_RELAXED)),
              static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[6], __ATOMIC_RELAXED)),
@@ -90,7 +96,47 @@ int wifiDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
              static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[12], __ATOMIC_RELAXED)),
              static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[13], __ATOMIC_RELAXED)),
              static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[14], __ATOMIC_RELAXED)),
-             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[3], __ATOMIC_RELAXED)));
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_stats[3], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[0], __ATOMIC_RELAXED)),
+             static_cast<int>(static_cast<int32_t>(__atomic_load_n(&nt01_wifi_rt_stats[1], __ATOMIC_RELAXED))),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[2], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[3], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[4], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[5], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[6], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[7], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[8], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[9], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[10], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[11], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[12], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[13], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[14], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[15], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[0], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[1], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[2], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[3], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[4], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[5], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[6], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[7], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[8], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[9], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[10], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[11], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[0], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[1], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[2], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[3], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[4], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[5], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[6], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[7], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[8], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[9], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[10], __ATOMIC_RELAXED)),
+             static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[11], __ATOMIC_RELAXED)));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -270,15 +316,8 @@ void enumerateEndpoint(const Window &dbi) {
                             IOSleep(5);
                         }
                     }
-                    if (__atomic_load_n(&gWifiMode, __ATOMIC_ACQUIRE) >= 3u &&
-                        __atomic_load_n(&nt01_wifi_stats[0], __ATOMIC_ACQUIRE) == 13u) {
-                        const int runtime = nt01_wifi_runtime_start();
-                        if (runtime) {
-                            IOLog("NT01 WiFi: Ath12k runtime start failed %d\n", runtime);
-                        } else {
-                            __atomic_store_n(&nt01_wifi_stats[0], 14u, __ATOMIC_RELEASE);
-                        }
-                    }
+                    // Runtime (SMMU + DMA + MSI + Ath12k) starts in wifiWorker() after
+                    // the 3-attempt link-training loop exits cleanly at step 13.
                 }
             } else {
                 wr32(cfg, 4u, cmd);
@@ -387,6 +426,30 @@ uint32_t trainPcie0(bool isRetry) {
     }
 
     __atomic_store_n(&nt01_wifi_stats[0], 7u, __ATOMIC_RELEASE);
+    // Program Qualcomm PARF BDF-to-SID hash table (CRC-8/ATM over requester 01:00.0)
+    // so PCIe0 DMA from the WCN7850 maps to Apps SMMU stream ID 0x1401 (root: 0x1400).
+    {
+        rmw32(parf, 0x2c00u, 1u, 0u);
+        for (unsigned i = 0u; i < 256u; ++i) wr32(parf, 0x2000u + 4u * i, 0u);
+        uint8_t hash = 0u;
+        const uint8_t bdfBytes[2] = {0x01u, 0x00u};
+        for (unsigned bi = 0u; bi < 2u; ++bi) {
+            hash = static_cast<uint8_t>(hash ^ bdfBytes[bi]);
+            for (unsigned bit = 0u; bit < 8u; ++bit) {
+                hash = (hash & 0x80u) ? static_cast<uint8_t>((hash << 1u) ^ 0x07u)
+                                      : static_cast<uint8_t>(hash << 1u);
+            }
+        }
+        constexpr uint32_t kRadioSidEntry = (0x100u << 16) | (1u << 8);
+        wr32(parf, 0x2000u + 4u * hash, kRadioSidEntry);
+        const uint32_t rbRoot = rd32(parf, 0x2000u);
+        const uint32_t rbRadio = rd32(parf, 0x2000u + 4u * hash);
+        const uint32_t rbCfg = rd32(parf, 0x2c00u);
+        if (rbRoot != 0u || rbRadio != kRadioSidEntry || (rbCfg & 1u) != 0u) {
+            IOLog("NT01 WiFi: PARF BDF-to-SID readback mismatch h=%u root=%08x radio=%08x cfg=%08x\n",
+                  static_cast<unsigned>(hash), rbRoot, rbRadio, rbCfg);
+        }
+    }
     rmw32(gcc, 0x6b070u, 3u, 0u);
     if (!waitMask(gcc, 0x6b048u, 1u << 31, 0u, 1000u)) goto done;
     {
@@ -463,6 +526,14 @@ void wifiWorker(void *arg, wait_result_t) {
             IOLog("NT01 WiFi: attempt %u stopped at step=%u clk=%x phy=%x ltssm=%x ep=%08x ee=%x\n",
                   att, st, nt01_wifi_stats[7], nt01_wifi_stats[8],
                   nt01_wifi_stats[9], nt01_wifi_stats[4], nt01_wifi_stats[14]);
+        }
+        if (mode >= 3u && __atomic_load_n(&nt01_wifi_stats[0], __ATOMIC_ACQUIRE) == 13u) {
+            const int runtime = nt01_wifi_runtime_start();
+            if (runtime) {
+                IOLog("NT01 WiFi: Ath12k runtime start failed %d\n", runtime);
+            } else {
+                __atomic_store_n(&nt01_wifi_stats[0], 14u, __ATOMIC_RELEASE);
+            }
         }
     } else {
         IOLog("NT01 WiFi: RPMh rail vote failed (voted=%u)\n", nt01_wifi_stats[6]);

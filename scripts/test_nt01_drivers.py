@@ -326,6 +326,7 @@ class TestNt01Drivers(unittest.TestCase):
         overlay_h = (PKG / 'Nt01DiagOverlay.h').read_text(encoding='utf-8')
         overlay_c = (PKG / 'Nt01DiagOverlay.c').read_text(encoding='utf-8')
         self.assertIn('NT01_DIAG_HUD_X0', overlay_h)
+        self.assertIn('NT01_DIAG_HUD_H  110u', overlay_h)
         self.assertIn('nt01_diag_overlay_swap_gen', overlay_h)
         self.assertIn('nt01_diag_overlay_render', overlay_h)
         self.assertIn('nt01_diag_overlay_enabled = 0u;', overlay_c)
@@ -333,6 +334,7 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn('g_hud_busy', overlay_c)
         self.assertIn('nt01_diag_overlay_toggle', overlay_c)
         self.assertIn('nt01_diag_overlay_render', overlay_c)
+        self.assertIn('0xFF90FFB0u', overlay_c)
 
         touch = (PKG / 'Nt01TouchProbe.cpp').read_text(encoding='utf-8')
         self.assertIn('inspectAndPublishTouchDriver', touch)
@@ -372,6 +374,7 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn("'Nt01DiagOverlay.c'", builder)
         self.assertIn('nt01_diag_overlay_render', builder)
         self.assertIn('nt01HudRect', builder)
+        self.assertIn('uint32_t bh = 110u;', builder)
         self.assertIn('nt01_backlight_on_frame_presented', builder)
         self.assertIn('gNt01UserSleep', builder)
         self.assertIn('nt01_legacy_display_set_sleep', builder)
@@ -665,12 +668,35 @@ class TestNt01Drivers(unittest.TestCase):
             'NT01_PCIE0_SID_ROOT', 'NT01_PCIE0_SID_RADIO', 'IOBufferMemoryDescriptor',
             'nw_wifi_start', 'nw_wifi_control_transport_set', 'ctl_register',
             'enableMsi', 'cfgWrite(4, 2, command | 6u)',
+            '0x98000000', '128u << 20', 'kIOMapWriteCombineCache',
+            'ctlGetOption', 'NW_CONTROL_GET_SESSION', '0x80000000u',
+            'irq_base = 1000', '_disable_preemption', 'publishMac',
+            'wlan_mac.bin', 'nw_wifi_stats.stage >= 4', 'nt01_wifi_rt_stats',
         ):
             self.assertIn(tok, runtime)
+        self.assertNotIn('inTaskWithPhysicalMask', runtime)
+
+        wifi_probe = (PKG / 'Nt01WifiProbe.cpp').read_text(encoding='utf-8')
+        self.assertIn('0x2c00u', wifi_probe)
+        self.assertIn('0x2000u', wifi_probe)
+        self.assertLess(wifi_probe.index('if (st == 13u) break;'),
+                        wifi_probe.index('nt01_wifi_runtime_start()'))
 
         ethernet = (PKG / 'Nt01Ethernet.cpp').read_text(encoding='utf-8')
-        for tok in ('IOClassNameOverride', 'NT01_SIOCSA80211', 'nt01_ethernet_wifi_attach'):
+        for tok in (
+            'IOClassNameOverride', 'NT01_SIOCSA80211', 'nt01_ethernet_wifi_attach',
+            'notifyWifiAttached', 'nt01_wifi_uc_stats', 'IOPrimaryInterface',
+        ):
             self.assertIn(tok, ethernet)
+        self.assertNotIn('weak_import', ethernet)
+
+        wifi_net = (PKG / 'WifiNet.cpp').read_text(encoding='utf-8')
+        for tok in ('KEV_DL_IF_ATTACHED', 'nt01_wifi_net_stats', 'in[2] != 0u'):
+            self.assertIn(tok, wifi_net)
+        self.assertNotIn('nt01_wifi_awdl_radio_power(int on) __attribute__((weak_import))', wifi_net)
+
+        touch = (PKG / 'Nt01TouchProbe.cpp').read_text(encoding='utf-8')
+        self.assertIn('W25 RT=', touch)
 
         firmware = json.loads((REPO / 'firmware/wcn7850/manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(firmware['revision'], 'a4ce85e98a33fa1021c31d1887fc2dffed27e8dd')

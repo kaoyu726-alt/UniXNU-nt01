@@ -57,10 +57,15 @@ extern "C" ifnet_t nt01_ethernet_ifnet(void);
 #else
 #define NT01_WIFI_ETHERNET 0
 #endif
-extern "C" void nt01_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" void nt01_wifi_awdl_radio_power(int on);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int nt01_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void nt01_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+// Test 25 WifiNet telemetry (read by HUD & kern.nt01_wifi_diag).
+// [0] attached, [1] ifnet_ready, [2] g_power, [3] pwr_set_cnt, [4] pwr_get_cnt,
+// [5] last_pwr_req, [6] last_pwr_rc, [7] last_pwr_len, [8] last_pwr_val,
+// [9] last_pwr_in2, [10] pwr_wait_settled (0=timeout, 1=settled, 2=unchanged), [11] scan_req_cnt
+extern "C" volatile uint32_t nt01_wifi_net_stats[12] = {};
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -266,13 +271,14 @@ int drain_disconnect() {
   disconnect_user();
   return wait_teardown();
 }
-void wait_power_transition(bool enabled) {
+bool wait_power_transition(bool enabled) {
   for (unsigned waited = 0; waited < 3000; waited += 10) {
     nw_wifi_status current; nw_wifi_status_get(&current);
-    if (enabled ? current.state != NW_STA_OFF : current.state == NW_STA_OFF) return;
+    if (enabled ? current.state != NW_STA_OFF : current.state == NW_STA_OFF) return true;
     nt01_wifi_wake(); IOSleep(10);
   }
   log(4, "wifi-net: radio %s transition did not settle", enabled ? "on" : "off");
+  return false;
 }
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
@@ -725,8 +731,53 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6] = {}; bool next = rq.req_val != 0; if (rq.req_data && rq.req_len) { if (copy_in(rq, in, sizeof in)) return EFAULT; next = rq.req_val != 0 || (rq.req_len >= sizeof(uint32_t) * 3 ? (in[2] != 0) : (in[0] != 0)); } const uint32_t requested = next ? 1u : 0u; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", requested, raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; gLinkSuppressed = false; memset(&gAir, 0, sizeof gAir); gLastPsScanMs = 0; gScanCursor = 0; gResultsShown = 0; __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); if (gCachedScan) thread_call_cancel(gCachedScan); log(6, "wifi-net: power set %u", requested); if (!gPower) disconnect_user(); nw_wifi_power(gPower); wait_power_transition(gPower); if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(gPower ? 1 : 0); nt01_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: {
+      uint32_t in[6] = {};
+      __atomic_fetch_add(&nt01_wifi_net_stats[3], 1u, __ATOMIC_RELAXED);
+      __atomic_store_n(&nt01_wifi_net_stats[7], rq.req_len, __ATOMIC_RELAXED);
+      __atomic_store_n(&nt01_wifi_net_stats[8], static_cast<uint32_t>(rq.req_val), __ATOMIC_RELAXED);
+      if (rq.req_data && rq.req_len) {
+        if (copy_in(rq, in, sizeof in)) {
+          __atomic_store_n(&nt01_wifi_net_stats[6], static_cast<uint32_t>(EFAULT), __ATOMIC_RELEASE);
+          return EFAULT;
+        }
+      }
+      __atomic_store_n(&nt01_wifi_net_stats[9], in[2], __ATOMIC_RELAXED);
+      const bool next = (rq.req_data && rq.req_len >= sizeof(uint32_t) * 3)
+          ? (in[2] != 0u)
+          : ((rq.req_data && rq.req_len >= sizeof(uint32_t)) ? (in[0] != 0u) : (rq.req_val != 0));
+      const uint32_t requested = next ? 1u : 0u;
+      __atomic_store_n(&nt01_wifi_net_stats[5], requested, __ATOMIC_RELEASE);
+      gUserJoin = true;
+      nw_wifi_status raw; nw_wifi_status_get(&raw);
+      if (next == gPower && (!next || raw.state != NW_STA_OFF)) {
+        log(6, "wifi-net: power set %u (unchanged, state %u)", requested, raw.state);
+        __atomic_store_n(&nt01_wifi_net_stats[2], gPower ? 1u : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&nt01_wifi_net_stats[10], 2u, __ATOMIC_RELAXED);
+        __atomic_store_n(&nt01_wifi_net_stats[6], 0u, __ATOMIC_RELEASE);
+        post_event(kEvPowerChanged, nullptr, 0);
+        return 0;
+      }
+      gPower = next;
+      __atomic_store_n(&nt01_wifi_net_stats[2], gPower ? 1u : 0u, __ATOMIC_RELEASE);
+      gLinkSuppressed = false;
+      memset(&gAir, 0, sizeof gAir);
+      gLastPsScanMs = 0; gScanCursor = 0; gResultsShown = 0;
+      __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+      if (gCachedScan) thread_call_cancel(gCachedScan);
+      log(6, "wifi-net: power set %u", requested);
+      if (!gPower) disconnect_user();
+      nw_wifi_power(gPower);
+      const bool settled = wait_power_transition(gPower);
+      __atomic_store_n(&nt01_wifi_net_stats[10], settled ? 1u : 0u, __ATOMIC_RELAXED);
+      __atomic_store_n(&nt01_wifi_net_stats[6], 0u, __ATOMIC_RELEASE);
+      nt01_wifi_awdl_radio_power(gPower ? 1 : 0);
+      nt01_wifi_wake();
+      post_event(kEvPowerChanged, nullptr, 0);
+      return 0;
+    }
     case kScanReq: case kScanReqMultiple: {
+      __atomic_fetch_add(&nt01_wifi_net_stats[11], 1u, __ATOMIC_RELAXED);
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
@@ -868,7 +919,15 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: { nw_wifi_status raw; nw_wifi_status_get(&raw); w[0] = 1; w[1] = 1; w[2] = gPower && raw.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24); }
+  case kPower: {
+    nw_wifi_status raw; nw_wifi_status_get(&raw);
+    const uint32_t on = (gPower && raw.state != NW_STA_OFF) ? 1u : 0u;
+    __atomic_fetch_add(&nt01_wifi_net_stats[4], 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&nt01_wifi_net_stats[2], on, __ATOMIC_RELAXED);
+    if (rq.req_len == 0 || !rq.req_data) { rq.req_val = static_cast<int32_t>(on); return 0; }
+    w[0] = 1; w[1] = 1; w[2] = on;
+    return copy_out(rq, w, 24);
+  }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
@@ -1016,7 +1075,7 @@ extern "C" void nt01_wifi_sleep_radio(int sleeping) {
     log(6, "wifi-net: radio off for sleep");
     disconnect_user();
     nw_wifi_power(0);
-    if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(0);
+    nt01_wifi_awdl_radio_power(0);
     nt01_wifi_wake();
     gSleepRadioOff = true;
     gSleepM3 = false;
@@ -1052,7 +1111,7 @@ extern "C" void nt01_wifi_sleep_radio(int sleeping) {
   if (!gPower) return;
   log(6, "wifi-net: radio on after sleep");
   nw_wifi_power(1);
-  if (nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(1);
+  nt01_wifi_awdl_radio_power(1);
   nt01_wifi_wake();
   nt01_wifi_sleep_stats[1] = nt01_wifi_sleep_stats[1] + 1;
 }
@@ -1237,7 +1296,11 @@ void trafficLog(void *, wait_result_t) {
     IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
     age_rx_spares();
 #if NT01_WIFI_ETHERNET
-    if (!gIf) { gIf = nt01_ethernet_ifnet(); if (!gIf) continue; }
+    if (!gIf) {
+      gIf = nt01_ethernet_ifnet();
+      if (!gIf) continue;
+      __atomic_store_n(&nt01_wifi_net_stats[1], 1u, __ATOMIC_RELEASE);
+    }
 #endif
     if (diagnostics && second % 10 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
@@ -1338,7 +1401,21 @@ extern "C" void nt01_wifi_net_start(const uint8_t mac[6]) {
   for (unsigned waited = 0; !(attached = nt01_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = nt01_ethernet_ifnet();
+  __atomic_store_n(&nt01_wifi_net_stats[0], 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&nt01_wifi_net_stats[1], gIf ? 1u : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&nt01_wifi_net_stats[2], gPower ? 1u : 0u, __ATOMIC_RELEASE);
+  if (gIf) {
+    struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
+    payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0;
+    snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");
+    struct kev_msg msg; memset(&msg, 0, sizeof msg);
+    msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS;
+    msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = KEV_DL_IF_ATTACHED;
+    msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
+    nt01_kev_post(&msg);
+  }
   nw_wifi_set_events(&gEvents);
+  post_event(kEvPowerChanged, nullptr, 0);
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }

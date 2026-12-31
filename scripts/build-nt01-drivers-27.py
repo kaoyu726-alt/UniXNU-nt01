@@ -266,9 +266,9 @@ static inline bool nt01HudRect(uint32_t logW, uint32_t logH,
     if (!__atomic_load_n(&nt01_diag_overlay_enabled, __ATOMIC_ACQUIRE) || logW <= 64u || logH <= 80u) return false;
     uint32_t bw = 1400u;
     if (bw > logW - 64u) bw = logW - 64u;
-    uint32_t bh = 88u;
+    uint32_t bh = 110u;
     if (bh > logH - 80u) bh = logH - 80u;
-    if (bw < 24u || bh < 72u) return false;
+    if (bw < 24u || bh < 96u) return false;
     *hx0 = 48u;
     *hy0 = 64u;
     *hx1 = 48u + bw;

@@ -119,7 +119,7 @@ static size_t hud_str_len(const char *s, size_t cap) {
 
 void nt01_diag_overlay_draw_lines(volatile void *fb, uint64_t fb_bytes, uint64_t fb_stride,
                                   uint32_t phys_w, uint32_t phys_h, unsigned rot,
-                                  const char *l1, const char *l2, const char *l3) {
+                                  const char *l1, const char *l2, const char *l3, const char *l4) {
     if (!fb || phys_w == 0u || phys_h == 0u) return;
     if (fb_stride < (uint64_t)phys_w * 4u) return;
     if (fb_stride * (uint64_t)(phys_h - 1u) + (uint64_t)phys_w * 4u > fb_bytes) return;
@@ -135,12 +135,13 @@ void nt01_diag_overlay_draw_lines(volatile void *fb, uint64_t fb_bytes, uint64_t
     if (box_w > log_w - 64u) box_w = log_w - 64u;
     uint32_t box_h = NT01_DIAG_HUD_H;
     if (box_h > log_h - 80u) box_h = log_h - 80u;
-    if (box_w < 24u || box_h < 72u) return;
+    if (box_w < 24u || box_h < 96u) return;
 
     const uint32_t max_chars = (box_w - 18u) / 12u;
     const size_t n1 = hud_str_len(l1, max_chars);
     const size_t n2 = hud_str_len(l2, max_chars);
     const size_t n3 = hud_str_len(l3, max_chars);
+    const size_t n4 = hud_str_len(l4, max_chars);
 
     volatile uint8_t *dst = (volatile uint8_t *)fb;
     const uint32_t bg = 0xFF0A1018u;
@@ -166,6 +167,11 @@ void nt01_diag_overlay_draw_lines(volatile void *fb, uint64_t fb_bytes, uint64_t
             row_len = n3;
             row_y = dy - 56u;
             row_fg = 0xFFFFFF90u;
+        } else if (dy >= 78u && dy < 92u) {
+            row_text = l4;
+            row_len = n4;
+            row_y = dy - 78u;
+            row_fg = 0xFF90FFB0u;
         }
         for (uint32_t dx = 0u; dx < box_w; ++dx) {
             uint32_t color = bg;
@@ -186,10 +192,12 @@ void nt01_diag_overlay_render(volatile void *fb, uint64_t fb_bytes, uint64_t fb_
     char l1[128];
     char l2[128];
     char l3[128];
+    char l4[128];
     l1[0] = '\0';
     l2[0] = '\0';
     l3[0] = '\0';
-    nt01_diag_fill_lines(l1, l2, l3);
-    nt01_diag_overlay_draw_lines(fb, fb_bytes, fb_stride, phys_w, phys_h, rot, l1, l2, l3);
+    l4[0] = '\0';
+    nt01_diag_fill_lines(l1, l2, l3, l4);
+    nt01_diag_overlay_draw_lines(fb, fb_bytes, fb_stride, phys_w, phys_h, rot, l1, l2, l3, l4);
     __atomic_store_n(&g_hud_busy, 0u, __ATOMIC_RELEASE);
 }

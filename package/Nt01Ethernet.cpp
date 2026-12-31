@@ -49,7 +49,11 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void nt01_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_Nt01Ethernet.cpp");
 // Result of the probe: 0 not run, 1 started, negative: the step that failed.
 extern "C" volatile int nt01_ethernet_state = 0;
-extern "C" void nt01_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" void nt01_wifi_awdl_radio_power(int on);
+// Test 25 Wi-Fi user-client/ioctl/attach telemetry (read by HUD & kern.nt01_wifi_diag).
+// [0] attached, [1] open_ok, [2] open_fail, [3] last_open_rc, [4] uc_calls, [5] ioctl_calls,
+// [6] not_priv, [7] last_uc_type, [8] last_uc_rc, [9] last_ioctl_type, [10] last_ioctl_rc, [11] ifnet_attached
+extern "C" volatile uint32_t nt01_wifi_uc_stats[12] = {};
 // The WiFi module's transmit function (consumes the frame; WifiNet.cpp), its Apple80211 request handler (an errno) and its link
 // state, once it attached.
 static int (*volatile gWifiOutput)(mbuf_t);
@@ -360,11 +364,19 @@ public:
                 memcpy(input + kRequestAt + 24, &length, 4);
             }
             if ((set || code == NT01_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
-                if (set && !administrator) result = kIOReturnNotPrivileged;
-                else {
+                int32_t reqType = 0;
+                memcpy(&reqType, input + kRequestAt + 16, 4);
+                if (!isAwdl) {
+                    __atomic_fetch_add(&nt01_wifi_uc_stats[4], 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[7],
+                                     (set ? 0x80000000u : 0u) | (static_cast<uint32_t>(reqType) & 0xffffu),
+                                     __ATOMIC_RELAXED);
+                }
+                if (set && !administrator) {
+                    result = kIOReturnNotPrivileged;
+                    if (!isAwdl) __atomic_fetch_add(&nt01_wifi_uc_stats[6], 1u, __ATOMIC_RELAXED);
+                } else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
-                    int32_t reqType = 0;
-                    memcpy(&reqType, input + kRequestAt + 16, 4);
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
                     // answers VIRTUAL_IF_CREATE/DELETE so wifip2pd discovers the pre-attached awdl0
                     // interface without modifying WifiNet.cpp or affecting awdl=0 boots.
@@ -414,6 +426,9 @@ public:
                 }
             }
         }
+        if (!isAwdl) {
+            __atomic_store_n(&nt01_wifi_uc_stats[8], static_cast<uint32_t>(result), __ATOMIC_RELEASE);
+        }
         IOFreeData(input, kInputSize);
         return result;
     }
@@ -447,24 +462,41 @@ public:
         if (cmd == NT01_SIOCSA80211 || cmd == NT01_SIOCGA80211) {
             int (*request)(unsigned long, void *) = isAwdl ? gAwdlRequest : gWifiRequest;
             if (!request || !arg1) return ENXIO;
+            SInt32 ioctlRc = 0;
             if (!isAwdl && gAwdlEnabled) {
                 nt01_apple80211req_wire *rq = static_cast<nt01_apple80211req_wire *>(arg1);
                 if (cmd == NT01_SIOCSA80211 && rq->req_type == NT01_A80211_IOC_VIRTUAL_IF_CREATE) {
                     uint32_t role = static_cast<uint32_t>(rq->req_val);
                     if (rq->req_data && rq->req_len >= 16) {
-                        if (copyin(rq->req_data + 12, &role, sizeof role) != 0) return EFAULT;
+                        if (copyin(rq->req_data + 12, &role, sizeof role) != 0) {
+                            ioctlRc = EFAULT;
+                        } else {
+                            ioctlRc = (role == NT01_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
+                        }
+                    } else {
+                        ioctlRc = (role == NT01_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
                     }
-                    return (role == NT01_A80211_VIRT_ROLE_AWDL) ? 0 : EOPNOTSUPP;
+                    __atomic_fetch_add(&nt01_wifi_uc_stats[5], 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[9],
+                                     (cmd == NT01_SIOCSA80211 ? 0x80000000u : 0u) | (static_cast<uint32_t>(rq->req_type) & 0xffffu),
+                                     __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[10], static_cast<uint32_t>(ioctlRc), __ATOMIC_RELEASE);
+                    return ioctlRc;
                 }
                 if (cmd == NT01_SIOCSA80211 &&
                     (rq->req_type == NT01_A80211_IOC_VIRTUAL_IF_DELETE ||
                      rq->req_type == NT01_A80211_IOC_GATEWAY_ADDRESS)) {
+                    __atomic_fetch_add(&nt01_wifi_uc_stats[5], 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[9],
+                                     0x80000000u | (static_cast<uint32_t>(rq->req_type) & 0xffffu),
+                                     __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[10], 0u, __ATOMIC_RELEASE);
                     return 0;
                 }
                 if (cmd == NT01_SIOCGA80211 && rq->req_type == NT01_A80211_IOC_CARD_CAPS) {
                     const uint32_t userCap = rq->req_len;
-                    const SInt32 rc = request(cmd, arg1);
-                    if (rc == 0 && rq->req_data && userCap >= 5) {
+                    ioctlRc = request(cmd, arg1);
+                    if (ioctlRc == 0 && rq->req_data && userCap >= 5) {
                         uint8_t caps[NT01_A80211_CAPS_EXT_BYTES] = {};
                         const uint32_t have = rq->req_len < sizeof caps ? rq->req_len : static_cast<uint32_t>(sizeof caps);
                         const uint32_t want = userCap >= sizeof caps ? static_cast<uint32_t>(sizeof caps)
@@ -475,23 +507,67 @@ public:
                             if (copyout(caps, rq->req_data, want) == 0) rq->req_len = want;
                         }
                     }
-                    return rc;
+                    __atomic_fetch_add(&nt01_wifi_uc_stats[5], 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[9], static_cast<uint32_t>(rq->req_type) & 0xffffu, __ATOMIC_RELAXED);
+                    __atomic_store_n(&nt01_wifi_uc_stats[10], static_cast<uint32_t>(ioctlRc), __ATOMIC_RELEASE);
+                    return ioctlRc;
                 }
             }
-            return request(cmd, arg1);
+            ioctlRc = request(cmd, arg1);
+            if (!isAwdl) {
+                const nt01_apple80211req_wire *rq = static_cast<const nt01_apple80211req_wire *>(arg1);
+                __atomic_fetch_add(&nt01_wifi_uc_stats[5], 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nt01_wifi_uc_stats[9],
+                                 (cmd == NT01_SIOCSA80211 ? 0x80000000u : 0u) | (static_cast<uint32_t>(rq->req_type) & 0xffffu),
+                                 __ATOMIC_RELAXED);
+                __atomic_store_n(&nt01_wifi_uc_stats[10], static_cast<uint32_t>(ioctlRc), __ATOMIC_RELEASE);
+            }
+            return ioctlRc;
         }
         return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
     }
     // Type 0 is the wireless framework's connection; the family's own types stay the family's.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override {
         if (type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
-        if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
+        if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) {
+            if (!isAwdl) {
+                __atomic_fetch_add(&nt01_wifi_uc_stats[2], 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nt01_wifi_uc_stats[3], static_cast<uint32_t>(kIOReturnNotReady), __ATOMIC_RELEASE);
+            }
+            return kIOReturnNotReady;
+        }
         Nt01WifiUserClient *client = OSTypeAlloc(Nt01WifiUserClient);
-        if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
+        if (!client || !client->initWithTask(owningTask, securityID, type)) {
+            OSSafeReleaseNULL(client);
+            if (!isAwdl) {
+                __atomic_fetch_add(&nt01_wifi_uc_stats[2], 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nt01_wifi_uc_stats[3], static_cast<uint32_t>(kIOReturnNoMemory), __ATOMIC_RELEASE);
+            }
+            return kIOReturnNoMemory;
+        }
         client->setIsAwdl(isAwdl);
-        if (!client->attach(this)) { client->release(); return kIOReturnError; }
-        if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+        if (!client->attach(this)) {
+            client->release();
+            if (!isAwdl) {
+                __atomic_fetch_add(&nt01_wifi_uc_stats[2], 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nt01_wifi_uc_stats[3], static_cast<uint32_t>(kIOReturnError), __ATOMIC_RELEASE);
+            }
+            return kIOReturnError;
+        }
+        if (!client->start(this)) {
+            client->detach(this);
+            client->release();
+            if (!isAwdl) {
+                __atomic_fetch_add(&nt01_wifi_uc_stats[2], 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nt01_wifi_uc_stats[3], static_cast<uint32_t>(kIOReturnError), __ATOMIC_RELEASE);
+            }
+            return kIOReturnError;
+        }
         *handler = client;
+        if (!isAwdl) {
+            __atomic_fetch_add(&nt01_wifi_uc_stats[1], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&nt01_wifi_uc_stats[3], 0u, __ATOMIC_RELEASE);
+        }
         return kIOReturnSuccess;
     }
     // The interface's subfamily is Wi-Fi (the wireless framework lists the Ethernet-family interfaces whose SIOCGIFTYPE answer
@@ -504,7 +580,9 @@ public:
             char name[16];
             snprintf(name, sizeof name, "%s%u", getNamePrefix(), getUnitNumber());
             setProperty("IOInterfaceName", name);
-            if (isAwdl) {
+            if (!isAwdl) {
+                __atomic_store_n(&nt01_wifi_uc_stats[11], 1u, __ATOMIC_RELEASE);
+            } else {
                 constexpr uint32_t kAwdlEflags =
                     kNt01IfefLocalnetPrivate | kNt01IfefIpv6Nd6Alt |
                     kNt01IfefRestrictedRecv | kNt01IfefAwdl | kNt01IfefNoAckPri;
@@ -569,14 +647,14 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
-        if (isAwdl && &nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(1);
+        if (isAwdl) nt01_wifi_awdl_radio_power(1);
         link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
         enabled = false;
         setLinkStatus(kIONetworkLinkValid, nullptr);
-        if (isAwdl && &nt01_wifi_awdl_radio_power) nt01_wifi_awdl_radio_power(0);
+        if (isAwdl) nt01_wifi_awdl_radio_power(0);
         return kIOReturnSuccess;
     }
 #endif
@@ -606,6 +684,14 @@ public:
         if (clamped == linkSpeedBps) return;
         linkSpeedBps = clamped;
         if (enabled && gWifiLink) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
+    }
+    void notifyWifiAttached() {
+        IOEthernetInterface *net = interface;
+        if (net) {
+            net->retain();
+            net->registerService();
+            net->release();
+        }
     }
     ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
     void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
@@ -644,6 +730,8 @@ bool Nt01Ethernet::start(IOService *provider)
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
         interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
     } else {
+        interface->setProperty("IOBuiltin", true);
+        interface->setProperty("IOPrimaryInterface", true);
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.
@@ -714,7 +802,9 @@ extern "C" bool nt01_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(
     gWifiRequest = request;
     gWifiKernelRequest = kernelRequest;
     gWifiOutput = output;
+    __atomic_store_n(&nt01_wifi_uc_stats[0], 1u, __ATOMIC_RELEASE);
     if (controller->enabled) controller->link(false);
+    controller->notifyWifiAttached();
     return true;
 }
 // The module's link: up after a join, down when it is lost or left.

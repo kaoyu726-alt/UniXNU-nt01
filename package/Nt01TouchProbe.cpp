@@ -64,6 +64,10 @@ extern volatile uint32_t nt01_gop_par_attr;
 extern volatile uint32_t nt01_copy_kb_last;
 extern volatile uint32_t nt01_usb_stats[6];
 extern volatile uint32_t nt01_wifi_stats[16];
+extern volatile int nt01_ethernet_state;
+extern volatile uint32_t nt01_wifi_rt_stats[16];
+extern volatile uint32_t nt01_wifi_uc_stats[12];
+extern volatile uint32_t nt01_wifi_net_stats[12];
 extern volatile int32_t nt01_adsp_stats[16];
 extern volatile int32_t nt01_battery_stats[16];
 extern int32_t nt01_thermal_cpu_max_deci_c(void);
@@ -1532,8 +1536,8 @@ extern "C" void nt01_hid_pulse_wake(void) {
     }
 }
 
-extern "C" void nt01_diag_fill_lines(char l1[128], char l2[128], char l3[128]) {
-    if (!l1 || !l2 || !l3) return;
+extern "C" void nt01_diag_fill_lines(char l1[128], char l2[128], char l3[128], char l4[128]) {
+    if (!l1 || !l2 || !l3 || !l4) return;
     const unsigned irq = gIrqPin.va ? (mmioRd32(gIrqPin, 4u) & 1u) : 9u;
     const uint32_t cl = __atomic_load_n(&gTouchHidChildren, __ATOMIC_ACQUIRE);
     const uint32_t lat = __atomic_load_n(&gTouchIrqLatchedCount, __ATOMIC_ACQUIRE);
@@ -1571,6 +1575,35 @@ extern "C" void nt01_diag_fill_lines(char l1[128], char l2[128], char l3[128]) {
              static_cast<unsigned>(__atomic_load_n(&nt01_cpufreq_voted_mhz[2], __ATOMIC_RELAXED)),
              static_cast<unsigned>(__atomic_load_n(&nt01_gpu_cur_mhz, __ATOMIC_RELAXED)),
              cpuC);
+    const unsigned rtStage = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[0], __ATOMIC_RELAXED));
+    const int rtErr = static_cast<int>(static_cast<int32_t>(__atomic_load_n(&nt01_wifi_rt_stats[1], __ATOMIC_RELAXED)));
+    const unsigned rtFail = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[2], __ATOMIC_RELAXED));
+    const unsigned nwStage = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[3], __ATOMIC_RELAXED));
+    const unsigned nwSta = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[4], __ATOMIC_RELAXED));
+    const unsigned nwBss = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[5], __ATOMIC_RELAXED));
+    const unsigned ctlConns = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[7], __ATOMIC_RELAXED));
+    const unsigned smmuFsr = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_rt_stats[10], __ATOMIC_RELAXED));
+    const int ethState = static_cast<int>(__atomic_load_n(&nt01_ethernet_state, __ATOMIC_RELAXED));
+    const unsigned ucAtt = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[0], __ATOMIC_RELAXED));
+    const unsigned ucOpenOk = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[1], __ATOMIC_RELAXED));
+    const unsigned ucOpenFail = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[2], __ATOMIC_RELAXED));
+    const unsigned ucCalls = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[4], __ATOMIC_RELAXED));
+    const unsigned ioctlCalls = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[5], __ATOMIC_RELAXED));
+    const unsigned ucNotPriv = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[6], __ATOMIC_RELAXED));
+    const unsigned ucLastRc = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_uc_stats[8], __ATOMIC_RELAXED));
+    const unsigned gPower = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[2], __ATOMIC_RELAXED));
+    const unsigned pwrSetCnt = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[3], __ATOMIC_RELAXED));
+    const unsigned pwrGetCnt = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[4], __ATOMIC_RELAXED));
+    const unsigned lastPwrReq = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[5], __ATOMIC_RELAXED));
+    const unsigned lastPwrRc = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[6], __ATOMIC_RELAXED));
+    const unsigned pwrSettled = static_cast<unsigned>(__atomic_load_n(&nt01_wifi_net_stats[10], __ATOMIC_RELAXED));
+    snprintf(l4, 128,
+             "W25 RT=%u/%d@%u NW=%u/S%u/B%u/C%u UC=%d/%u/O%u:%u/R%u:%u/NP%u/E%X PW=%u/%u:%u/Q%u:%u/W%u F=%X",
+             rtStage, rtErr, rtFail,
+             nwStage, nwSta, nwBss, ctlConns,
+             ethState, ucAtt, ucOpenOk, ucOpenFail, ucCalls, ioctlCalls, ucNotPriv, ucLastRc & 0xffffu,
+             gPower, pwrSetCnt, pwrGetCnt, lastPwrReq, lastPwrRc & 0xffu, pwrSettled,
+             smmuFsr);
 }
 
 extern "C" void nt01_touch_diag_dump(void) {
