@@ -231,7 +231,7 @@ static void testAudioReachPackets(void) {
     /* PARAM_ID_TDM_LANE_CFG 0x0800106A must explicitly enable lane 0 (lane_mask=1), and
      * PARAM_ID_HW_INTF_CLK_CFG 0x0800113C must request the 6.144 MHz TDM bit clock. */
     int foundLane = 0, foundClk = 0, foundPwr = 0;
-    for (uint32_t at = 24u; at + 44u <= tdmCfgLen; at += 4u) {
+    for (uint32_t at = 24u; at + 24u <= tdmCfgLen; at += 4u) {
         if (le32(b + at) != NT01_AR_IID_SPEAKER_TDM) continue;
         const uint32_t pid = le32(b + at + 4u);
         const uint8_t *p = b + at + 16u;
