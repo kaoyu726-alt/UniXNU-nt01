@@ -31,12 +31,9 @@ extern "C" {
 void nt01_gcc_vote_lock(void);
 void nt01_gcc_vote_unlock(void);
 int nt01_audio_service_register(void);
-volatile int32_t nt01_audio_stats[8];
-volatile int32_t nt01_audio_m1[32];
+volatile int32_t nt01_audio_stats[8] = {};
+volatile int32_t nt01_audio_m1[32] = {};
 }
-
-volatile int32_t nt01_audio_stats[8];
-volatile int32_t nt01_audio_m1[32];
 
 namespace {
 
@@ -1411,7 +1408,7 @@ extern "C" int nt01_audio_uc_command(uint32_t selector, uint64_t arg) {
     if (!g.cb) return -1;
     switch (selector) {
     case Nt01AudioSelStartOutput: {
-        uint32_t prev = __atomic_load_n(&g.wantOutput, __ATOMIC_ACQ_REL);
+        uint32_t prev = __atomic_load_n(&g.wantOutput, __ATOMIC_ACQUIRE);
         if (prev == 0u) {
             uint64_t anchor = arg ? arg : mach_absolute_time();
             __atomic_store_n(&g.cb->out_anchor_host, anchor, __ATOMIC_RELAXED);
