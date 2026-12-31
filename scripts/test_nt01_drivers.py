@@ -418,7 +418,9 @@ class TestNt01Drivers(unittest.TestCase):
         br = (PKG / 'Nt01BootReset.cpp').read_text(encoding='utf-8')
         self.assertIn('"nt01_reboot_edl"', br)
         self.assertIn('nt01_boot_reset_edl', br)
-        self.assertIn('nt01_br_set_reason', br)
+        self.assertIn('0x01fd9000ULL', br)
+        self.assertIn('tzIoWrite', br)
+        self.assertIn('0xc2000502ULL', br)
 
         i2c_c = (PKG / 'Nt01GeniI2c.c').read_text(encoding='utf-8')
         self.assertIn('nt01_geni_i2c_start_write16', i2c_c)

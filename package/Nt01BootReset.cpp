@@ -15,6 +15,8 @@ vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t
 void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 int nt01_boot_reset_bootloader(char *text, unsigned cap);
 int nt01_boot_reset_edl(char *text, unsigned cap);
+void nt01_scm_lock(void);
+void nt01_scm_unlock(void);
 }
 
 extern "C" {
@@ -168,6 +170,66 @@ int rebootBootloaderSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
     return rc ? EIO : 0;
 }
 
+// Qualcomm SCM TZ download-mode SMC helpers (CAF qcom_scm.c ABI, FAST_CALL SMC64 SiP only).
+// Handles INTERRUPTED resume, WAITQ_WAKE ack, and V2_EBUSY retry under global nt01_scm_lock.
+struct TzSmcRes { int64_t x0; uint64_t x1; };
+
+TzSmcRes tzSmcLocked(uint64_t fn, uint32_t arginfo, uint64_t a0, uint64_t a1) {
+    TzSmcRes res = {-1, 0ull};
+    for (unsigned busy = 0u; busy < 20u; ++busy) {
+        uint64_t nextFn = fn, cookie = 0ull;
+        uint32_t curArgs = arginfo;
+        uint64_t cur0 = a0, cur1 = a1, cur2 = 0ull, cur3 = 0ull;
+        nt01_scm_lock();
+        bool retryBusy = false;
+        for (unsigned resumes = 0u; resumes < 100000u; ++resumes) {
+            register uint64_t x0 __asm__("x0") = nextFn;
+            register uint64_t x1 __asm__("x1") = curArgs;
+            register uint64_t x2 __asm__("x2") = cur0;
+            register uint64_t x3 __asm__("x3") = cur1;
+            register uint64_t x4 __asm__("x4") = cur2;
+            register uint64_t x5 __asm__("x5") = cur3;
+            register uint64_t x6 __asm__("x6") = cookie;
+            register uint64_t x7 __asm__("x7") = 0u;
+            __asm__ volatile("smc #0"
+                             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                             :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+            const int64_t st = static_cast<int64_t>(x0);
+            if (st == 1) {  // QCOM_SCM_INTERRUPTED
+                nextFn = 1u;
+                cookie = x6;
+                continue;
+            }
+            if (st == 3) {  // QCOM_SCM_WAITQ_WAKE
+                nextFn = (1ull << 30) | (2ull << 24) | (0x24ull << 8) | 0x01ull;
+                curArgs = 1u;
+                cur0 = x2 & 0xffffffffu;
+                cur1 = cur2 = cur3 = 0ull;
+                cookie = 0ull;
+                continue;
+            }
+            res = {st, x1};
+            if (st == -12) retryBusy = true;
+            break;
+        }
+        nt01_scm_unlock();
+        if (!retryBusy) break;
+        IOSleep(30);
+    }
+    return res;
+}
+
+int tzIoRead(uint64_t addr, uint32_t &outVal) {
+    TzSmcRes r = tzSmcLocked(0xc2000501ULL, 1u, addr, 0ull);
+    outVal = static_cast<uint32_t>(r.x1 & 0xffffffffull);
+    return r.x0 == 0 ? 0 : static_cast<int>(r.x0);
+}
+
+int tzIoWrite(uint64_t addr, uint32_t val) {
+    TzSmcRes r = tzSmcLocked(0xc2000502ULL, 2u, addr, static_cast<uint64_t>(val));
+    return r.x0 == 0 ? 0 : static_cast<int>(r.x0);
+}
+
 int rebootEdlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int value = 0;
     const int err = sysctl_handle_int(oid, &value, 0, req);
@@ -294,24 +356,36 @@ int nt01_boot_reset_bootloader(char *text, unsigned cap) {
 }
 
 int nt01_boot_reset_edl(char *text, unsigned cap) {
-    ResetMaps m = {};
-    uint8_t before = 0xffu;
-    uint8_t after = 0xffu;
-    int rc = openMaps(&m, 1);
-    if (rc) {
-        if (text && cap) snprintf(text, cap, "edl refused: open=%d find=%d", rc, m.find);
-        unmapAll(&m);
-        return rc;
+    // Verified live on NT01 (kernel 31c44619): SDAM 0x071:0x48 reason=3 performs a normal reboot,
+    // NOT 9008 (Valve Deckard mode-edl=3 is board-specific). Stock Android "reboot edl" on NT01
+    // uses CAF qcom_scm_set_download_mode(QCOM_DOWNLOAD_EDL=1): DT /firmware/qcom_scm gives
+    // qcom,dload-mode = <syscon@1fc0000, 0x19000> -> TCSR dload_mode_addr = 0x01fd9000 written
+    // via TZ SCM_IO_WRITE (0xC2000502), followed by warm PSCI SYSTEM_RESET.
+    constexpr uint64_t kTcsrDloadAddr = 0x01fd9000ULL;
+    constexpr uint32_t kQcomDownloadEdl = 1u;
+    uint32_t before = 0u, after = 0u;
+    const int rdBeforeRc = tzIoRead(kTcsrDloadAddr, before);
+    const int wrRc = tzIoWrite(kTcsrDloadAddr, kQcomDownloadEdl);
+    const int rdAfterRc = tzIoRead(kTcsrDloadAddr, after);
+
+    bool armed = (wrRc == 0 && rdAfterRc == 0 && (after & 0x3fu) != 0u);
+    int fallbackRc = -1;
+    if (!armed) {
+        // Fallback: QCOM_SCM_SVC_BOOT (1) / QCOM_SCM_BOOT_SET_DLOAD_MODE (0x10) -> fast SMC 0xC2000110.
+        TzSmcRes r = tzSmcLocked(0xc2000110ULL, 2u, static_cast<uint64_t>(kQcomDownloadEdl), 0ull);
+        fallbackRc = static_cast<int>(r.x0);
+        armed = (r.x0 == 0);
     }
-    if (m.f.owner != m.a.ee) {
-        if (text && cap) snprintf(text, cap, "edl refused: apid %d owned by EE %d", m.f.apid, m.f.owner);
-        unmapAll(&m);
-        return 5;
+
+    if (text && cap) {
+        snprintf(text, cap, "edl-tz: tcsr=%08x rd=%d wr=%d after=%08x/%d fb=%d armed=%d",
+                 before, rdBeforeRc, wrRc, after, rdAfterRc, fallbackRc, armed ? 1 : 0);
     }
-    rc = nt01_br_set_reason(m.obs, m.chn, &m.a, m.f.apid, (uint8_t)NT01_PMIC_REBOOT_EDL, &before, &after);
-    if (text && cap) snprintf(text, cap, "edl: cell %02x -> %02x rc=%d", before, after, rc);
-    unmapAll(&m);
-    if (rc) return 10 + rc;
+    IOLog("[nt01-power] %s\n", (text && cap) ? text : "edl-tz");
+    if (!armed) {
+        // Refuse to reboot blindly when TrustZone download-mode arming failed.
+        return 100;
+    }
     psciCall(NT01_PSCI_SYSTEM_RESET, 0);
     return 99;
 }
