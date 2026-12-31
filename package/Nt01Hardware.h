@@ -25,15 +25,17 @@
 #define NT01_PDC_BASE                0x0b220000ULL
 #define NT01_PDC_SIZE                0x00002000ULL
 
-// DRAM & reservations (8 GiB SKU; verified against vendor_boot_a.img tree [4] & live /proc/iomem)
+// DRAM & reservations (16 GiB SKU; live /proc/meminfo 15,707,852 kB)
 #define NT01_DRAM_LOW_BASE           0x80000000ULL
 #define NT01_DRAM_LOW_SIZE           0x80000000ULL
-#define NT01_DRAM_HIGH_A_BASE        0x880000000ULL // 763 MiB
-#define NT01_DRAM_HIGH_A_SIZE        0x2FB00000ULL
-#define NT01_DRAM_HIGH_B_BASE        0x8B0000000ULL // 183 MiB
-#define NT01_DRAM_HIGH_B_SIZE        0x0B700000ULL
-#define NT01_DRAM_HIGH_C_BASE        0x8C0000000ULL // 5120 MiB (5 GiB contiguous)
-#define NT01_DRAM_HIGH_C_SIZE        0x140000000ULL
+#define NT01_DRAM_HIGH_A_BASE        0x880000000ULL // 759 MiB (live early-memory log)
+#define NT01_DRAM_HIGH_A_SIZE        0x2F700000ULL
+#define NT01_DRAM_HIGH_B_BASE        0x8B0000000ULL // 143 MiB
+#define NT01_DRAM_HIGH_B_SIZE        0x08F00000ULL
+#define NT01_DRAM_HIGH_C_BASE        0x8C0000000ULL // 9216 MiB (through 0xB00000000)
+#define NT01_DRAM_HIGH_C_SIZE        0x240000000ULL
+#define NT01_DRAM_HIGH_TAIL_BASE     0xB00000000ULL // 4096 MiB (late-online block)
+#define NT01_DRAM_HIGH_TAIL_SIZE     0x100000000ULL
 #define NT01_SPLASH_BASE             0xe3940000ULL
 #define NT01_SPLASH_SIZE             0x02b00000ULL
 #define NT01_CMD_DB_BASE             0x81c60000ULL

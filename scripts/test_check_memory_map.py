@@ -144,11 +144,12 @@ class AuditTest(unittest.TestCase):
         self.assertTrue(any('covers no reservation' in problem for problem in problems), problems)
 
     def test_bank1_high_ram_regions_pass_and_mmio_hole_fails(self):
-        high_dram = Region('DRAM High', 0x880000000, 0x180000000, 'test')
+        high_dram = Region('DRAM High', 0x880000000, 0x380000000, 'test')
         descriptors = [
-            dram_region('RAM High A', 0x880000000, 0x2FB00000),
-            dram_region('RAM High B', 0x8B0000000, 0x0B700000),
-            dram_region('RAM High', 0x8C0000000, 0x140000000),
+            dram_region('RAM High A', 0x880000000, 0x2F700000),
+            dram_region('RAM High B', 0x8B0000000, 0x08F00000),
+            dram_region('RAM High', 0x8C0000000, 0x240000000),
+            dram_region('RAM High Tail', 0xB00000000, 0x100000000),
         ]
         problems, _, unexplained = memory_map.audit(descriptors, [], DRAM, high_dram)
         self.assertEqual(problems, [])
@@ -174,7 +175,9 @@ class MapSourceTest(unittest.TestCase):
         self.assertEqual(by_name['DXE Heap'].address, 0xB8000000)
         self.assertIn('RAM High', by_name)
         self.assertEqual(by_name['RAM High'].address, 0x8C0000000)
-        self.assertEqual(by_name['RAM High'].length, 0x140000000)
+        self.assertEqual(by_name['RAM High'].length, 0x240000000)
+        self.assertEqual(by_name['RAM High Tail'].address, 0xB00000000)
+        self.assertEqual(by_name['RAM High Tail'].length, 0x100000000)
         # The register regions are MMIO and so stay out of the DRAM audit.
         self.assertFalse(by_name['TLMM'].dram)
         self.assertTrue(by_name['HYP'].dram)

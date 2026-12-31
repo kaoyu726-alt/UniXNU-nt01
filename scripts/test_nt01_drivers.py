@@ -45,7 +45,7 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertEqual(defs['NT01_TSENS2_TM_BASE'], 0x0c22a000)
         self.assertEqual(defs['NT01_RPMH_RSC_DRV2_BASE'], 0x17a20000)
         self.assertEqual(defs['NT01_DRAM_HIGH_C_BASE'], 0x8c0000000)
-        self.assertEqual(defs['NT01_DRAM_HIGH_C_SIZE'], 0x140000000)
+        self.assertEqual(defs['NT01_DRAM_HIGH_C_SIZE'], 0x240000000)
         self.assertEqual(defs['NT01_PMIC_SDAM_PPID'], 0x071)
         self.assertEqual(defs['NT01_PMIC_REBOOT_CELL'], 0x48)
         self.assertEqual(defs['NT01_PANEL_WIDTH'], 1800)

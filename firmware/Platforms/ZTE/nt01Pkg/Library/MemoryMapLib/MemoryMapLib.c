@@ -1,10 +1,13 @@
 //
-//  NT01 UEFI memory map -- verified against live NT01 vendor_boot_a.img.
+//  NT01 UEFI memory map -- verified against live NT01 hardware and vendor_boot_a.img.
 //
 //  Source: vendor_boot_a.img (sha256 c99caf39f46ea7e30ff43802c91cb35dd6e68f986aa47d5805aee00b1d06c850)
 //    DTB [4] "Qualcomm Technologies, Inc. PineappleP v2 SoC" (qcom,pineapplep, 581316 bytes)
 //    36/36 fixed /reserved-memory reservations match verbatim; splash_region
 //    (0xE3940000 + 0x2B00000) is declared in board.toml [[bootimg.dtb_node]].
+//    The high DRAM map is for the 16 GiB SKU (live /proc/meminfo: 15,707,852 kB).
+//    Android's early-memory log shows the high ranges ending at 0x8AF700000,
+//    0x8B8F00000 and 0xB00000000, plus the 0xB00000000..0xC00000000 block.
 //
 //  Recheck after firmware updates with:
 //    python3 scripts/check-memory-map.py --dtb <nt01.dtb> -v
@@ -71,10 +74,14 @@ gMemoryDescriptor[] = {
   {"Kernel",             0xA8000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
   {"DXE Heap",           0xB8000000, 0x1FCC0000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
-  // DDR: Bank 1 high DRAM (6 GiB physical bank 0x880000000..0x9FFFFFFFF, verified from live NT01 /memory)
-  {"RAM High A",         0x880000000, 0x2FB00000,  AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  {"RAM High B",         0x8B0000000, 0x0B700000,  AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  {"RAM High",           0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  // DDR: 16 GiB SKU high DRAM (14 GiB span 0x880000000..0xBFFFFFFFF).
+  // Android 15 early-memory ranges: 0x880000000..0x8AF6FFFFF (759 MiB),
+  // 0x8B0000000..0x8B8EFFFFF (143 MiB), 0x8C0000000..0xAFFFFFFF
+  // plus the late-online 0xB00000000..0xBFFFFFFFF block (4 GiB).
+  {"RAM High A",         0x880000000, 0x2F700000,  AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"RAM High B",         0x8B0000000, 0x08F00000,  AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"RAM High",           0x8C0000000, 0x240000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"RAM High Tail",      0xB00000000, 0x100000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
   // Other memory regions
   {"AOP_SS_MSG_RAM",     0x0C300000, 0x00100000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},

@@ -1,6 +1,6 @@
 # NT01 双系统架构、芯片性能榨干与最新特性移植说明
 
-本文说明努比亚平板 Pro（`NT01` / `SM8650-AB`，8 GiB RAM，256 GB UFS）在 **Android 15 ↔ macOS 27.3 (`26C5035r`)** 之间的双系统自由切换方案、性能最大化改动，以及与社区最新 SM8650（`limingerf/UniXNU-tb710fu`）和 SM8550（`UniXNU/UniXNU-sheng`）方案的功能对齐进度。
+本文说明努比亚平板 Pro（`NT01` / `SM8650-AB`，16 GiB RAM，512 GB UFS）在 **Android 15 ↔ macOS 27.3 (`26C5035r`)** 之间的双系统自由切换方案、性能最大化改动，以及与社区最新 SM8650（`limingerf/UniXNU-tb710fu`）和 SM8550（`UniXNU/UniXNU-sheng`）方案的功能对齐进度。
 
 > [!WARNING]
 > 当前阶段**严格保持真机只读**，未对平板写入任何分区或属性。本文涉及的任何分区调整或刷写命令，均须在云编译全部通过且离线备份完成后再由你手动执行。
@@ -26,9 +26,9 @@
 
 对照 `limingerf/UniXNU-tb710fu`（SM8650，macOS 27.3）与 `UniXNU/UniXNU-sheng`（SM8550，macOS 27.3）最新方案，已在本仓库直接移植并适配 NT01 实机 DTB 的功能：
 
-1. **解锁完整 ~6.35 GiB 可用内存**（此前仅 2 GiB 保守窗口，会触发 `dyld` 内存不足抖动）
-   - 在 `MemoryMapLib.c` 补齐实机验证的 Bank-1 高位内存三段（`RAM High A` 763 MiB + `RAM High B` 183 MiB + `RAM High` 5120 MiB），严格排除 4–34 GiB MMIO 空洞。
-   - `board.toml` 开启 `owned_memory_size = "0x180000000"`、`owned_memory_excluded_ranges = 64`、`owned_memory_outside_ranges = 64`、`owned_memory_outside_reserved = ["0xd0000000:0x70000"]`、`loader_inputs = true`，并保留 `memory@80000000` 以配合 `ml_adopt_outside_memory()` 吸收低位 `DXE Heap`。
+1. **解锁 16 GiB SKU 的高位内存**（此前误用 8 GiB 地图，`window-auto` 的 6 GiB 窗口最终在 0x8AF700000 触发 `dc civac` 外部中止）
+   - 在 `MemoryMapLib.c` 补齐实机 `/proc/meminfo`（15,707,852 kB）与 Android early-memory 日志验证的 16 GiB 高位内存四段（`RAM High A` 759 MiB + `RAM High B` 143 MiB + `RAM High` 9216 MiB + `RAM High Tail` 4096 MiB）。
+   - `board.toml` 保留 `owned_memory_size = "0x180000000"` 作为回退；`window-auto` 会按 14 GiB 高位跨度自动扩大窗口。`owned_memory_excluded_ranges = 64`、`owned_memory_outside_ranges = 64`、`owned_memory_outside_reserved = ["0xd0000000:0x70000"]`、`loader_inputs = true` 保持不变，并保留 `memory@80000000` 以配合 `ml_adopt_outside_memory()` 吸收低位 `DXE Heap`。
 2. **修正 SM8650-AB EPSS 4 域真实映射 + 闭环 `cpufreq=4` 调频与 RPMh DDR 调压**
    - 依据 `nt01.dtb` 修正旧映射错误：`d0` (`0x17d91000`, `cpu0-1` A520)、`d1` (`0x17d92000`, `cpu5-6` A720-low)、`d2` (`0x17d93000`, `cpu7` X4 Prime)、`d3` (`0x17d94000`, `cpu2-4` A720-high)。
    - 新增 `Nt01PowerPolicy.h`、`Nt01Rpmh.{h,c}` 与升级版 `Nt01CpuFreqProbe.cpp`：动态读取 `/cpus/*/reg` MPIDR 映射域，支持 macOS `LowPowerMode`/`HighPowerMode`（`kern.nt01_power_mode` = `0/1/2`）、L3 EPSS 动态频率缩放、以及 10 档 RPMh `SH0`/`MC0`/`ACV` LPDDR5X/LLCC 带宽投票（`cpufreq-ddr=0` 可关闭）。

@@ -17,8 +17,9 @@
 //   GMU       0x03d69000 (not 0x03d6a000)
 //   EPSS      4 domains 0x17d91000..0x17d94000 (2+3+2+1 cores)
 //   Panel     native portrait 1800x2880 (144/120/90/60 Hz video mode)
-//   RAM       8 GiB SKU (low bank 0x80000000..0x100000000; high banks
-//             0x880000000+0x2fb00000, 0x8b0000000+0x0b700000, 0x8c0000000+0x140000000)
+//   RAM       16 GiB SKU (low bank 0x80000000..0x100000000; high banks
+//             0x880000000+0x2f700000, 0x8b0000000+0x08f00000,
+//             0x8c0000000+0x240000000, 0xb00000000+0x100000000)
 
 /dts-v1/;
 /include/ "sm8550.dtsi"

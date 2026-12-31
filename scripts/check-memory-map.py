@@ -46,8 +46,8 @@ UEFI_REGIONS = (
     'UEFI RESV', 'Kernel', 'DXE Heap',
 )
 
-# Verified SM8650 Bank-1 high DRAM regions (0x880000000..0x9FFFFFFFF).
-HIGH_RAM_REGIONS = ('RAM High A', 'RAM High B', 'RAM High')
+# Verified NT01 16 GiB SKU high DRAM regions (0x880000000..0xBFFFFFFFF).
+HIGH_RAM_REGIONS = ('RAM High A', 'RAM High B', 'RAM High', 'RAM High Tail')
 
 # Matches one `gMemoryDescriptor[]` entry. The fields after the length are
 # HobOption, ResourceType, ResourceAttribute, MemoryType and ArmAttribute; only
@@ -216,7 +216,7 @@ def main() -> int:
     parser.add_argument('--dram-base', type=lambda value: int(value, 0), default=0x80000000)
     parser.add_argument('--dram-size', type=lambda value: int(value, 0), default=0x80000000)
     parser.add_argument('--high-dram-base', type=lambda value: int(value, 0), default=0x880000000)
-    parser.add_argument('--high-dram-size', type=lambda value: int(value, 0), default=0x180000000)
+    parser.add_argument('--high-dram-size', type=lambda value: int(value, 0), default=0x380000000)
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='also list every descriptor and every free band')
     args = parser.parse_args()
