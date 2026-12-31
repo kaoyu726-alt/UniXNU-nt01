@@ -224,7 +224,7 @@ static void testAudioReachPackets(void) {
             assert(p[20] == 1u && p[21] == 0u);                     /* sync_mode = 1 (TDM_LONG_SYNC_MODE) */
             assert(p[22] == 0u);                                    /* invert_sync = 0 */
             assert(p[24] == 1u && p[25] == 0u);                     /* data delay = 1 BCLK */
-            assert(le32(p - 8u) == 28u);                            /* param_size = 28 */
+            assert(le32(p - 8u) == 32u);                            /* param_end writes align8(28)=32 size */
         }
     }
     assert(foundTdm);
