@@ -14,6 +14,7 @@ extern "C" {
 vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
 void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 int nt01_boot_reset_bootloader(char *text, unsigned cap);
+int nt01_boot_reset_edl(char *text, unsigned cap);
 }
 
 extern "C" {
@@ -30,6 +31,7 @@ int gPlatformResetAvailable = 0;
 unsigned gWdtStarted = 0;
 unsigned gWdtStopped = 0;
 struct sysctl_oid gRebootBootloaderOid;
+struct sysctl_oid gRebootEdlOid;
 int gSysctlRegistered = 0;
 
 uint64_t pageRound(uint64_t size) {
@@ -166,6 +168,17 @@ int rebootBootloaderSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_re
     return rc ? EIO : 0;
 }
 
+int rebootEdlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int value = 0;
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr || value == 0) return err;
+    if (value != 1) return EINVAL;
+    char msg[128];
+    const int rc = nt01_boot_reset_edl(msg, sizeof(msg));
+    IOLog("[nt01-power] sysctl reboot-edl: %s (rc=%d)\n", msg, rc);
+    return rc ? EIO : 0;
+}
+
 void registerSysctl() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = 1;
@@ -179,6 +192,17 @@ void registerSysctl() {
     oid.oid_descr = "Write 1 to set PMIC SDAM bootloader flag and PSCI reset";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
+
+    auto &edl = gRebootEdlOid;
+    edl.oid_parent = &sysctl__kern_children;
+    edl.oid_number = OID_AUTO;
+    edl.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    edl.oid_name = "nt01_reboot_edl";
+    edl.oid_handler = rebootEdlSysctl;
+    edl.oid_fmt = "I";
+    edl.oid_descr = "Write 1 to set PMIC SDAM EDL flag (reason 3) and PSCI reset";
+    edl.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&edl);
 }
 }  // namespace
 
@@ -263,6 +287,29 @@ int nt01_boot_reset_bootloader(char *text, unsigned cap) {
     }
     rc = nt01_br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
     if (text && cap) snprintf(text, cap, "reset: cell %02x -> %02x rc=%d", before, after, rc);
+    unmapAll(&m);
+    if (rc) return 10 + rc;
+    psciCall(NT01_PSCI_SYSTEM_RESET, 0);
+    return 99;
+}
+
+int nt01_boot_reset_edl(char *text, unsigned cap) {
+    ResetMaps m = {};
+    uint8_t before = 0xffu;
+    uint8_t after = 0xffu;
+    int rc = openMaps(&m, 1);
+    if (rc) {
+        if (text && cap) snprintf(text, cap, "edl refused: open=%d find=%d", rc, m.find);
+        unmapAll(&m);
+        return rc;
+    }
+    if (m.f.owner != m.a.ee) {
+        if (text && cap) snprintf(text, cap, "edl refused: apid %d owned by EE %d", m.f.apid, m.f.owner);
+        unmapAll(&m);
+        return 5;
+    }
+    rc = nt01_br_set_reason(m.obs, m.chn, &m.a, m.f.apid, (uint8_t)NT01_PMIC_REBOOT_EDL, &before, &after);
+    if (text && cap) snprintf(text, cap, "edl: cell %02x -> %02x rc=%d", before, after, rc);
     unmapAll(&m);
     if (rc) return 10 + rc;
     psciCall(NT01_PSCI_SYSTEM_RESET, 0);

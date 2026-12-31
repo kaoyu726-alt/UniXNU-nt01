@@ -40,6 +40,7 @@ NT01_C_SOURCES = [
     'Nt01Hid.c',
     'Nt01DiagOverlay.c',
     'Nt01Aw882xx.c',
+    'Nt01AudioReach.c',
     'Nt01WcnPower.c',
     'FatVolume.c',
     'QcomMdt.c',
@@ -74,6 +75,7 @@ NT01_LATE_CPP_SOURCES = [
     'Nt01Backlight.cpp',
     'Nt01BatteryProbe.cpp',
     'Nt01UsbProbe.cpp',
+    'Nt01AudioService.cpp',
 ]
 
 NT01_TOUCH_FW_SIZE = 245760
@@ -1471,6 +1473,10 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
         PACKAGE / 'Nt01Ethernet.cpp',
         display_probe,
         PACKAGE / 'Nt01Hardware.h',
+        PACKAGE / 'Nt01GeniI2c.h',
+        PACKAGE / 'Nt01Aw882xx.h',
+        PACKAGE / 'Nt01AudioAbi.h',
+        PACKAGE / 'Nt01AudioReach.h',
         PACKAGE / 'Nt01GpuPowerBoard.h',
         PACKAGE / 'Nt01GmuVotes.c',
         PACKAGE / 'Nt01BootResetCore.h',

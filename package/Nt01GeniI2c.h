@@ -105,6 +105,10 @@ typedef struct {
 
 int nt01_geni_i2c_prepare(Nt01GeniI2c *g, const Nt01GeniIo *io, uint8_t address, uint32_t *config);
 int nt01_geni_i2c_start_write(Nt01GeniI2c *g, uint8_t reg, uint8_t value);
+/* 16-bit big-endian register value write: 3-byte I2C frame {reg, hi, lo} (AW882xx). */
+int nt01_geni_i2c_start_write16(Nt01GeniI2c *g, uint8_t reg, uint16_t value);
+/* Force engine software state back to idle after an unacknowledged cancel/abort. */
+void nt01_geni_i2c_reset_state(Nt01GeniI2c *g);
 int nt01_geni_i2c_start_read(Nt01GeniI2c *g, uint8_t reg);
 int nt01_geni_i2c_start_read_n(Nt01GeniI2c *g, uint8_t reg, uint8_t count);
 int nt01_geni_i2c_event(Nt01GeniI2c *g, uint32_t status);

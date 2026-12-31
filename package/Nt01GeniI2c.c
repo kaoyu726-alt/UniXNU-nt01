@@ -56,6 +56,26 @@ int nt01_geni_i2c_start_write(Nt01GeniI2c *g, uint8_t reg, uint8_t value)
     return 0;
 }
 
+int nt01_geni_i2c_start_write16(Nt01GeniI2c *g, uint8_t reg, uint16_t value)
+{
+    if (g->phase != Nt01GeniIdle) return -1;
+    g->reading = 0;
+    g->error = Nt01GeniOk;
+    const uint8_t bytes[3] = {reg, (uint8_t)(value >> 8u), (uint8_t)(value & 0xffu)};
+    start_tx(g, bytes, 3u, 0);
+    return 0;
+}
+
+void nt01_geni_i2c_reset_state(Nt01GeniI2c *g)
+{
+    wr(g, NT01_GENI_TX_WATERMARK, 0);
+    wr(g, NT01_GENI_M_CMD_CTRL, NT01_GENI_CMD_CTRL_ABORT);
+    wr(g, NT01_GENI_M_IRQ_CLEAR, 0xffffffffu);
+    g->phase = Nt01GeniIdle;
+    g->reading = 0;
+    g->tx_words = 0;
+}
+
 int nt01_geni_i2c_start_read(Nt01GeniI2c *g, uint8_t reg)
 {
     return nt01_geni_i2c_start_read_n(g, reg, 1u);

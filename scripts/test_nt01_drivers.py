@@ -400,6 +400,96 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertEqual(defs['NT01_AW_RX_PORT_ID'], 0x1006)
         self.assertEqual(defs['NT01_AW_TX_PORT_ID'], 0x1007)
 
+    def test_nt01_m1_audio_and_edl_sources_and_abi(self) -> None:
+        import ctypes
+        hw = parse_defines(PKG / 'Nt01Hardware.h')
+        self.assertEqual(hw['NT01_PMIC_REBOOT_EDL'], 3)
+        self.assertEqual(hw['NT01_PMIC_REBOOT_BOOTLOADER'], 2)
+        self.assertEqual(hw['NT01_I2C0_SDA_GPIO'], 70)
+        self.assertEqual(hw['NT01_I2C0_SCL_GPIO'], 71)
+        self.assertEqual(hw['NT01_GCC_I2CHUB_SE3_CBCR'], 0x17058)
+        self.assertEqual(hw['NT01_GCC_I2CHUB_SE3_RCG'], 0x1705c)
+        self.assertEqual(hw['NT01_TDM_SCK_GPIO'], 121)
+        self.assertEqual(hw['NT01_TDM_WS_GPIO'], 123)
+        self.assertEqual(hw['NT01_TDM_DOUT_GPIO'], 124)
+
+        br_core = (PKG / 'Nt01BootResetCore.h').read_text(encoding='utf-8')
+        self.assertIn('nt01_br_set_reason', br_core)
+        br = (PKG / 'Nt01BootReset.cpp').read_text(encoding='utf-8')
+        self.assertIn('"nt01_reboot_edl"', br)
+        self.assertIn('nt01_boot_reset_edl', br)
+        self.assertIn('nt01_br_set_reason', br)
+
+        i2c_c = (PKG / 'Nt01GeniI2c.c').read_text(encoding='utf-8')
+        self.assertIn('nt01_geni_i2c_start_write16', i2c_c)
+        self.assertIn('nt01_geni_i2c_reset_state', i2c_c)
+
+        aw_h = (PKG / 'Nt01Aw882xx.h').read_text(encoding='utf-8')
+        aw_c = (PKG / 'Nt01Aw882xx.c').read_text(encoding='utf-8')
+        self.assertIn('NT01_AW882XX_ADDR0', (PKG / 'Nt01Aw882xx.c').read_text(encoding='utf-8'))
+        self.assertIn('NT01_AW2055_ID', aw_c)
+        self.assertIn('NT01_AW2071_ID', aw_c)
+        self.assertIn('0x2055u', aw_h)
+        self.assertIn('0x2071u', aw_h)
+        self.assertIn('NT01_AW_SCENE_ALT', aw_h)
+        # Never hard-reject non-0x2113 inside init_amp
+        init_body = aw_c.split('int nt01_aw882xx_init_amp(', 1)[1].split('\nint ', 1)[0]
+        self.assertNotIn('return -3;', init_body)
+
+        reach_c = (PKG / 'Nt01AudioReach.c').read_text(encoding='utf-8')
+        self.assertIn('NT01_AR_TDM_SLOT_MASK', reach_c)
+        self.assertIn('0x0700100E', (PKG / 'Nt01AudioReach.h').read_text(encoding='utf-8'))
+
+        probe = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        self.assertIn('"adsp_apps"', probe)
+        self.assertIn('"nt01_audio_diag"', probe)
+        self.assertIn('"nt01_audio_tone"', probe)
+        self.assertNotIn('long double', probe)
+
+        svc = (PKG / 'Nt01AudioService.cpp').read_text(encoding='utf-8')
+        self.assertIn('preModLoad(g_kernel_kmod_info.name)', svc)
+        self.assertIn('clientMemoryForType', svc)
+        self.assertIn('externalMethod', svc)
+        self.assertIn('NativeSandboxGrantProcess', svc)
+
+        builder = (SCRIPTS / 'build-nt01-drivers-27.py').read_text(encoding='utf-8')
+        c_part = builder.split('NT01_C_SOURCES = [', 1)[1].split(']', 1)[0]
+        late_part = builder.split('NT01_LATE_CPP_SOURCES = [', 1)[1].split(']', 1)[0]
+        cpp_part = builder.split('NT01_CPP_SOURCES = [', 1)[1].split(']', 1)[0]
+        self.assertIn("'Nt01AudioReach.c'", c_part)
+        self.assertIn("'Nt01AudioService.cpp'", late_part)
+        self.assertIn("'Nt01AudioProbe.cpp'", cpp_part)
+
+        import tomllib
+        board = tomllib.loads((REPO / 'board.toml').read_text(encoding='utf-8'))
+        kargs = board['payload']['kernel_args']
+        self.assertIn('audio=2', kargs)
+        self.assertLess(len(' '.join(kargs)), 1000)
+
+        wf = (REPO / '.github/workflows/build-macos.yml').read_text(encoding='utf-8')
+        self.assertIn('test_nt01_audio_c', wf)
+
+        class Nt01AudioControl(ctypes.Structure):
+            _fields_ = [
+                ('magic', ctypes.c_uint32), ('version', ctypes.c_uint32), ('state', ctypes.c_uint32), ('rate', ctypes.c_uint32),
+                ('out_channels', ctypes.c_uint32), ('in_channels', ctypes.c_uint32), ('period_frames', ctypes.c_uint32), ('ring_frames', ctypes.c_uint32),
+                ('tdm_slots', ctypes.c_uint32), ('slot_mask', ctypes.c_uint32), ('lead_frames', ctypes.c_uint32), ('zts_period_frames', ctypes.c_uint32),
+                ('hal_volume_milli', ctypes.c_uint32), ('hal_mute', ctypes.c_uint32), ('starts', ctypes.c_uint32), ('stops', ctypes.c_uint32),
+                ('ticks_per_frame_q32', ctypes.c_uint64), ('out_anchor_host', ctypes.c_uint64), ('out_written', ctypes.c_uint64),
+                ('out_written_host', ctypes.c_uint64), ('out_read_frame', ctypes.c_uint64), ('dma_done_frames', ctypes.c_uint64),
+                ('last_write_done_host', ctypes.c_uint64),
+                ('out_late', ctypes.c_uint32), ('resyncs', ctypes.c_uint32), ('underruns', ctypes.c_uint32),
+                ('mix_peak', ctypes.c_uint32), ('amp_powered_mask', ctypes.c_uint32),
+                ('reserved', ctypes.c_uint8 * (2048 - 140)),
+            ]
+        self.assertEqual(ctypes.sizeof(Nt01AudioControl), 2048)
+        self.assertEqual(Nt01AudioControl.amp_powered_mask.offset, 136)
+        abi_path = REPO / 'package/Nt01AudioAbi.h'
+        self.assertIn('2048 - 140', abi_path.read_text(encoding='utf-8'))
+        hal_mirror = REPO.parent / 'tools/nt01-audio-hal/src/Nt01AudioAbi.h'
+        if hal_mirror.is_file():
+            self.assertEqual(hal_mirror.read_bytes(), abi_path.read_bytes())
+
     def test_26c5035r_abi_fixtures_present_and_consistent(self) -> None:
         expected = [
             'legacy-display-26C5035r.json',

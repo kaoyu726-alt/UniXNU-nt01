@@ -118,4 +118,20 @@ static inline int nt01_br_set_bootloader(volatile uint32_t *obs, volatile uint32
     return *after == next ? 0 : 40;
 }
 
+/* Generic SDAM reboot-reason write into bits 7:1 preserving bit 0, with observer readback verify. */
+static inline int nt01_br_set_reason(volatile uint32_t *obs, volatile uint32_t *chn,
+                                     const struct nt01_br_arbiter *a, int apid, uint8_t reason,
+                                     uint8_t *before, uint8_t *after) {
+    if (!before || !after || reason > 0x7fu) return 50;
+    int rc = nt01_br_read8(obs, a, apid, NT01_PMIC_REBOOT_CELL, before);
+    if (rc) return 10 + rc;
+    uint8_t next = (uint8_t)((*before & ~NT01_BR_REBOOT_MASK) |
+                             ((reason & 0x7fu) << NT01_BR_REBOOT_SHIFT));
+    rc = nt01_br_write8(chn, apid, NT01_PMIC_REBOOT_CELL, next);
+    if (rc) return 20 + rc;
+    rc = nt01_br_read8(obs, a, apid, NT01_PMIC_REBOOT_CELL, after);
+    if (rc) return 30 + rc;
+    return *after == next ? 0 : 40;
+}
+
 #endif  // NT01_BOOT_RESET_CORE_H

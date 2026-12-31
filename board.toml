@@ -239,6 +239,7 @@ kernel_args = [
   "buttons=1",
   "usb=2",
   "adsp=2",
+  "audio=2",
   "wifi=3",
   "battery=1",
   "cpufreq=4",

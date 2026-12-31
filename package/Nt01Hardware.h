@@ -152,12 +152,23 @@
 #define NT01_PMIC_SDAM_PPID          0x071u         // PMK8550 SDAM reboot reason peripheral
 #define NT01_PMIC_REBOOT_CELL        0x48u          // byte 0x48 bits 7:1
 #define NT01_PMIC_REBOOT_BOOTLOADER  2u             // reboot into fastboot/bootloader
+#define NT01_PMIC_REBOOT_EDL         3u             // reboot into EDL 9008 (pmk8550 mode-edl = 0x03, bits 7:1)
 #define NT01_GPIO_SLIDE              182u           // 0xb6, code 0x0f
 #define NT01_GPIO_DOCK               0u             // code 0x05
 
 // Audio: 4x AW882xx SmartPA on I2C0 (0x0098c000) + WCD939x on I2C5 (0x00a8c000)
 #define NT01_I2C0_BASE               0x0098c000ULL
 #define NT01_I2C0_SPI                467u           // 0x1d3
+#define NT01_I2C0_SDA_GPIO           70u            // i2chub0_se3_l0
+#define NT01_I2C0_SCL_GPIO           71u            // i2chub0_se3_l1
+// SM8650 gcc-sm8650.c: i2c_hub_3 (0x98c000) uses GCC_QUPV3_I2C_S3_CLK (BIT(13) @0x52008, CBCR 0x17058, CMD_RCGR 0x1705c)
+#define NT01_GCC_I2CHUB_SE3_VOTE_MASK ((1u << 7) | (1u << 8) | (1u << 13)) // s_ahb + core + s3
+#define NT01_GCC_I2CHUB_SE3_CBCR     0x17058u
+#define NT01_GCC_I2CHUB_SE3_RCG      0x1705cu       // CMD_RCGR; CFG_RCGR at +4 (19.2 MHz BI_TCXO)
+// Speaker Secondary TDM (LPAIF_MAIN=0, TDM_SECONDARY=1): 4 slots x 32-bit @ 48 kHz
+#define NT01_TDM_SCK_GPIO            121u           // i2s1_sck (TLMM func 1)
+#define NT01_TDM_WS_GPIO             123u           // i2s1_ws  (TLMM func 1)
+#define NT01_TDM_DOUT_GPIO           124u           // i2s1_data1 (TLMM func 1; GPIO122 is DIN and unused)
 #define NT01_AW882XX_COUNT           4u
 #define NT01_AW882XX_ADDR0           0x34u
 #define NT01_AW882XX_ADDR1           0x35u
