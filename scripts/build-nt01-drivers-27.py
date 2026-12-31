@@ -13,6 +13,7 @@ matching the hash check in UniXNU/scripts/build-xnu-4k-baseline.sh.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -1096,7 +1097,7 @@ public:
     cpp_rec = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
     c_rec = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
 
-    def compile_unit(rec: dict, src: Path, dst: Path, extra: tuple[str, ...] = ()) -> None:
+    def build_compile_cmd(rec: dict, src: Path, dst: Path, extra: tuple[str, ...] = ()) -> list:
         cmd, args, idx = [], rec['arguments'], 0
         while idx < len(args):
             val = args[idx]
@@ -1114,10 +1115,63 @@ public:
             idx += 1
         cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                 '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(PACKAGE), *extra]
+        return [str(x) for x in cmd]
+
+    def compile_unit(rec: dict, src: Path, dst: Path, extra: tuple[str, ...] = ()) -> None:
+        cmd = build_compile_cmd(rec, src, dst, extra)
         run(cmd, cwd=rec['directory'])
 
     cpp_extra = ('-Wno-unknown-warning-option', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
                  '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion')
+
+    def board_cpp_extra(name: str) -> tuple[str, ...]:
+        extra = cpp_extra
+        if name in ('Nt01WifiRuntime.cpp', 'WifiNet.cpp'):
+            extra = cpp_extra + ('-I', str(DEVICE / 'drivers/Ath12kWifi/include'))
+        if name == 'Nt01GpuProbe.cpp':
+            extra = cpp_extra + (
+                '-I', str(ROOT / 'build/nt01-adreno750-inc'),
+                '-I', str(ROOT / 'build/nt01-gmu'),
+                '-I', str(ROOT / 'kits/Sm8550Platform'),
+                '-I', str(ROOT / 'kits/AdrenoFirmware'),
+                '-I', str(ROOT / 'kits/AdrenoPM4'),
+                '-I', str(ROOT / 'kits/ArmSmmu4K'),
+                '-I', str(ROOT / 'drivers/Adreno740'),
+                '-I', str(ROOT / 'build/adreno740/include'),
+            )
+        return extra
+
+    # Parallel preflight across every NT01 board source: collect ALL compiler errors in one
+    # pass (instead of failing on the first typo after Ath12kWifi) before continuing to the
+    # normal build loops. Produces temporary objects only; normal build outputs unchanged.
+    pre_dir = OUT / 'board-preflight'
+    pre_dir.mkdir(exist_ok=True)
+    pre_jobs = []
+    for name in NT01_C_SOURCES:
+        pre_jobs.append(('c', name, ('-mgeneral-regs-only',)))
+    for name in NT01_CPP_SOURCES:
+        pre_jobs.append(('cpp', name, board_cpp_extra(name)))
+    for name in NT01_LATE_CPP_SOURCES:
+        pre_jobs.append(('late', name, cpp_extra))
+
+    def run_preflight_job(job):
+        kind, name, extra = job
+        rec = c_rec if kind == 'c' else cpp_rec
+        suffix = {'c': '.o', 'cpp': '.cpp.o', 'late': '.late.o'}[kind]
+        dst = pre_dir / (Path(name).stem + suffix)
+        cmd = build_compile_cmd(rec, PACKAGE / name, dst, extra)
+        proc = subprocess.run(cmd, cwd=rec['directory'], capture_output=True, text=True, timeout=300)
+        return name, proc.returncode, (proc.stdout or '') + (proc.stderr or '')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        pre_results = list(pool.map(run_preflight_job, pre_jobs))
+    pre_failures = [(n, rc, out) for (n, rc, out) in pre_results if rc != 0]
+    if pre_failures:
+        for n, rc, out in pre_failures:
+            print(f'=== NT01 PREFLIGHT FAIL: {n} (rc={rc}) ===\n{out}', flush=True)
+        raise RuntimeError(f'NT01 board preflight failed for {len(pre_failures)} source(s): '
+                           + ', '.join(n for n, _, _ in pre_failures))
+    print(f'NT01 board preflight: all {len(pre_jobs)} C/C++ units compiled cleanly (-Werror)', flush=True)
 
     staged_display = OUT / 'staged-legacy-display' / 'NativeLegacyDisplay.cpp'
     stage_legacy_display_source(ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', staged_display)
@@ -1415,21 +1469,7 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 
     for name in NT01_CPP_SOURCES:
         dst = board_dir / (Path(name).stem + '.o')
-        extra = cpp_extra
-        if name in ('Nt01WifiRuntime.cpp', 'WifiNet.cpp'):
-            extra = cpp_extra + ('-I', str(DEVICE / 'drivers/Ath12kWifi/include'))
-        if name == 'Nt01GpuProbe.cpp':
-            extra = cpp_extra + (
-                '-I', str(ROOT / 'build/nt01-adreno750-inc'),
-                '-I', str(ROOT / 'build/nt01-gmu'),
-                '-I', str(ROOT / 'kits/Sm8550Platform'),
-                '-I', str(ROOT / 'kits/AdrenoFirmware'),
-                '-I', str(ROOT / 'kits/AdrenoPM4'),
-                '-I', str(ROOT / 'kits/ArmSmmu4K'),
-                '-I', str(ROOT / 'drivers/Adreno740'),
-                '-I', str(ROOT / 'build/adreno740/include'),
-            )
-        compile_unit(cpp_rec, PACKAGE / name, dst, extra)
+        compile_unit(cpp_rec, PACKAGE / name, dst, board_cpp_extra(name))
         archive_objs.append(dst)
 
     for name in NT01_LATE_CPP_SOURCES:

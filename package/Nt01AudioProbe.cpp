@@ -16,9 +16,9 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/task.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
-#include <stdio.h>
 #include <string.h>
 #include "Nt01Hardware.h"
 #include "Nt01GeniI2c.h"
