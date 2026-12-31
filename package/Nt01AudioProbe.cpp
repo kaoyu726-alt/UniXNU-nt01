@@ -874,6 +874,9 @@ bool submitPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool fadeIn
             const uint32_t a = (sAmp < 0) ? static_cast<uint32_t>(-sAmp) : static_cast<uint32_t>(sAmp);
             if (a > peak) peak = a;
         }
+        if (peak > __atomic_load_n(&g.cb->mix_peak, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g.cb->mix_peak, peak, __ATOMIC_RELAXED);
+        }
     } else {
         for (uint32_t i = 0u; i < kPeriodFrames; ++i) {
             const uint32_t idx = static_cast<uint32_t>((startFrame + i) & (kRingFrames - 1u));

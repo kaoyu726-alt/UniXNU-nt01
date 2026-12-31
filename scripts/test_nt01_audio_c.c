@@ -217,13 +217,21 @@ static void testAudioReachPackets(void) {
             foundTdm = 1;
             const uint8_t *p = b + at + 16u;
             assert(le32(p) == 0u && le32(p + 4u) == 1u);           /* LPAIF_MAIN=0, TDM_SECONDARY=1 */
-            assert(p[8] == 1u && p[10] == 1u);                      /* short sync, internal */
+            assert(p[8] == 1u && p[9] == 0u);                       /* sync_src = 1 (internal master) */
+            assert(p[10] == 1u && p[11] == 0u);                     /* ctrl_data_out_enable = 1 */
             assert(le32(p + 12u) == 0x0fu);                         /* slot_mask=0x0f */
             assert(p[16] == 4u && p[18] == 32u);                    /* num_slots=4, slot_width=32 */
-            break;
+            assert(p[20] == 1u && p[21] == 0u);                     /* sync_mode = 1 (TDM_LONG_SYNC_MODE) */
+            assert(p[22] == 0u);                                    /* invert_sync = 0 */
+            assert(p[24] == 1u && p[25] == 0u);                     /* data delay = 1 BCLK */
+            assert(le32(p - 8u) == 28u);                            /* param_size = 28 */
         }
     }
     assert(foundTdm);
+    /* 0x0800106A is PARAM_ID_TDM_LANE_CFG (must NOT be sent with lane_mask=2 on single-lane TDM) */
+    for (uint32_t i = 0u; i + 4u <= tdmCfgLen; ++i) {
+        assert(!(b[i] == 0x6au && b[i+1] == 0x10u && b[i+2] == 0x00u && b[i+3] == 0x08u));
+    }
 
     assert(testPacket(b, nt01_ar_open_playback_stream(b, sizeof(b), 14u), 1u, NT01_AR_OP_GRAPH_OPEN) > 100u);
     assert(testPacket(b, nt01_ar_config_playback_stream(b, sizeof(b), 15u), 1u, NT01_AR_OP_SET_CFG) > 100u);

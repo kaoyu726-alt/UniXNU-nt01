@@ -22,7 +22,6 @@
 #define NT01_PARAM_HW_EP_MF         0x08001017u
 #define NT01_PARAM_FRAME_SIZE_FACTOR 0x08001018u
 #define NT01_PARAM_TDM_INTF         0x0800101Bu
-#define NT01_PARAM_DMA_DATA_ALIGN   0x0800106Au
 #define NT01_CONTAINER_GC           0x0B001001u
 #define NT01_MEDIA_PCM              0x09001000u
 #define NT01_PERF_LOW_LATENCY       2u
@@ -36,8 +35,8 @@
 #define NT01_IN_PORT                2u
 #define NT01_LPAIF_MAIN             0u
 #define NT01_TDM_SECONDARY          1u
-#define NT01_TDM_SHORT_SYNC         1u
-#define NT01_TDM_SYNC_INTERNAL      1u
+#define NT01_TDM_SYNC_SRC_INTERNAL  1u
+#define NT01_TDM_LONG_SYNC_MODE     1u
 #define NT01_INTERLEAVED            1u
 #define NT01_DEINTERLEAVED_UNPACKED 3u
 
@@ -195,18 +194,26 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
     begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
 
+    /* PARAM_ID_TDM_INTF_CFG (0x0800101B) - official param_id_tdm_intf_cfg_t layout:
+     *   +0 u32 lpaif_type, +4 u32 intf_idx, +8 u16 sync_src, +10 u16 ctrl_data_out_enable,
+     *   +12 u32 slot_mask, +16 u16 nslots_per_frame, +18 u16 slot_width,
+     *   +20 u16 sync_mode, +22 u16 invert_sync, +24 u16 ctrl_sync_data_delay, +26 u16 reserved.
+     * Values match the proven SM8650 4x32 LPAIF secondary TDM reference (Piano):
+     * sync_mode = TDM_LONG_SYNC_MODE (1), data delay = 1 BCLK, master internal sync, data-out on.
+     * Do NOT send 0x0800106A (it is PARAM_ID_TDM_LANE_CFG, not DMA_DATA_ALIGN; sending
+     * 2 there sets lane_mask=2 and disables physical lane 0 on single-lane TDM). */
     uint32_t at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_INTF);
-    put32(&w, NT01_LPAIF_MAIN);
-    put32(&w, NT01_TDM_SECONDARY);
-    put16(&w, NT01_TDM_SHORT_SYNC);
-    put16(&w, NT01_TDM_SYNC_INTERNAL);
-    put32(&w, NT01_AR_TDM_SLOT_MASK);
-    put16(&w, NT01_AR_TDM_SLOTS);
-    put16(&w, NT01_AR_TDM_BITS);
-    put16(&w, 0);
-    put16(&w, 0);
-    put16(&w, 0);
-    put16(&w, 0);
+    put32(&w, NT01_LPAIF_MAIN);         /* lpaif_type = LPAIF (0) */
+    put32(&w, NT01_TDM_SECONDARY);      /* intf_idx = TDM_SECONDARY (1) */
+    put16(&w, NT01_TDM_SYNC_SRC_INTERNAL); /* sync_src = internal (1, master BCLK/WS) */
+    put16(&w, 1u);                      /* ctrl_data_out_enable = enable (1) */
+    put32(&w, NT01_AR_TDM_SLOT_MASK);   /* slot_mask = 0x0f */
+    put16(&w, NT01_AR_TDM_SLOTS);       /* nslots_per_frame = 4 */
+    put16(&w, NT01_AR_TDM_BITS);        /* slot_width = 32 */
+    put16(&w, NT01_TDM_LONG_SYNC_MODE); /* sync_mode = 1 */
+    put16(&w, 0u);                      /* ctrl_invert_sync_pulse = 0 */
+    put16(&w, 1u);                      /* ctrl_sync_data_delay = 1 BCLK */
+    put16(&w, 0u);                      /* reserved = 0 */
     param_end(&w, at);
 
     at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_HW_EP_MF);
@@ -218,10 +225,6 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
 
     at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_FRAME_SIZE_FACTOR);
     put32(&w, 1);
-    param_end(&w, at);
-
-    at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_DMA_DATA_ALIGN);
-    put32(&w, 2);
     param_end(&w, at);
 
     cmd_payload_end(&w, cmd);
