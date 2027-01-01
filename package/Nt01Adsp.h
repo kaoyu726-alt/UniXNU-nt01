@@ -31,6 +31,12 @@ Nt01AdspChannel *nt01_adsp_channel(const char *name, uint32_t intent_size, uint3
 /* Queue one message onto an open channel (non-blocking). Returns 0 on success. */
 int nt01_adsp_send(Nt01AdspChannel *channel, const void *data, uint32_t length);
 
+/* An odd epoch is up. Timed messages are sent only in the supplied up epoch
+ * and before the absolute mach deadline. Zero return means enqueued, not sent. */
+uint64_t nt01_adsp_channel_epoch(const Nt01AdspChannel *channel);
+int nt01_adsp_send_until(Nt01AdspChannel *channel, const void *data, uint32_t length,
+                         uint64_t epoch, uint64_t deadline);
+
 extern volatile int32_t nt01_adsp_stats[16];
 extern char nt01_adsp_text[96];
 

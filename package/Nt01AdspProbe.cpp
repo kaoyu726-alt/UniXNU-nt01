@@ -55,7 +55,9 @@ struct Nt01AdspChannel {
     void *context;
     uint8_t *storage;
     QcomGlinkChannel *glink;
+    uint64_t epoch;
     struct Message {
+        uint64_t epoch, deadline;
         uint32_t length;
         uint8_t data[NT01_ADSP_MAX_MESSAGE];
     } *queue;
@@ -589,6 +591,10 @@ bool waitUntil(uint32_t ms, F done) {
 
 void clientState(void *ctx, QcomGlinkChannel *, int up) {
     Nt01AdspChannel *c = static_cast<Nt01AdspChannel *>(ctx);
+    const uint64_t old = __atomic_load_n(&c->epoch, __ATOMIC_RELAXED);
+    // Each new connection gets a distinct odd value. This callback and the
+    // send pump run on the same ADSP worker; producers only load the epoch.
+    __atomic_store_n(&c->epoch, ((old + 2u) & ~1ull) | (up ? 1ull : 0ull), __ATOMIC_RELEASE);
     if (c->client.state) c->client.state(c->context, up);
 }
 
@@ -619,6 +625,13 @@ void pumpSends() {
             IOLockLock(gClientLock);
             if (!c.count) { IOLockUnlock(gClientLock); break; }
             Nt01AdspChannel::Message *m = &c.queue[c.head];
+            if (m->deadline && (m->epoch != nt01_adsp_channel_epoch(&c) ||
+                                mach_absolute_time() >= m->deadline)) {
+                c.head = (c.head + 1u) % kQueue;
+                c.count -= 1u;
+                IOLockUnlock(gClientLock);
+                continue;
+            }
             IOLockUnlock(gClientLock);
             const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
             if (rc != QcomGlinkOk) break;
@@ -918,19 +931,37 @@ extern "C" Nt01AdspChannel *nt01_adsp_channel(const char *name, uint32_t intent_
     return c;
 }
 
-extern "C" int nt01_adsp_send(Nt01AdspChannel *c, const void *data, uint32_t length) {
+extern "C" uint64_t nt01_adsp_channel_epoch(const Nt01AdspChannel *c) {
+    return c ? __atomic_load_n(&c->epoch, __ATOMIC_ACQUIRE) : 0ull;
+}
+
+static int enqueueAdsp(Nt01AdspChannel *c, const void *data, uint32_t length,
+                       uint64_t epoch, uint64_t deadline) {
     if (!gClientLock || !c || !data || !length) return -2;
     if (length > NT01_ADSP_MAX_MESSAGE) return -1;
     IOLockLock(gClientLock);
-    if (c->count == kQueue) {
+    if (c->count == kQueue || (deadline && (!(epoch & 1u) ||
+        epoch != nt01_adsp_channel_epoch(c) || mach_absolute_time() >= deadline))) {
         IOLockUnlock(gClientLock);
         return -1;
     }
     Nt01AdspChannel::Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);
     m.length = length;
+    m.epoch = epoch;
+    m.deadline = deadline;
     c->count += 1u;
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int nt01_adsp_send(Nt01AdspChannel *c, const void *data, uint32_t length) {
+    return enqueueAdsp(c, data, length, 0ull, 0ull);
+}
+
+extern "C" int nt01_adsp_send_until(Nt01AdspChannel *c, const void *data, uint32_t length,
+                                    uint64_t epoch, uint64_t deadline) {
+    if (!deadline) return -2;
+    return enqueueAdsp(c, data, length, epoch, deadline);
 }

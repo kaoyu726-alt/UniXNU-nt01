@@ -774,6 +774,25 @@ class TestNt01Drivers(unittest.TestCase):
         for tok in ('kern.nt01_adsp_diag', 'kern.nt01_battery_diag', 'kern.nt01_wifi_diag'):
             self.assertIn(tok, rt)
 
+    def test_lpass_diagnostic_keeps_speaker_traffic_untimed(self):
+        audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        rx = audio[audio.index('void onGlinkReceive('):audio.index('void onWriteDone(')]
+        self.assertLess(rx.index('acceptPrmRx(data, length)'), rx.index('g.rxRing['))
+        step = audio[audio.index('void stepPrmDiagnostic('):audio.index('uint32_t nextTok()')]
+        self.assertIn('if (!requested && !gPrm.lease.pending.token) return;', step)
+        self.assertIn('else if (!idle) rc = kPrmOutputBusy;', step)
+        self.assertIn('epoch != gPrm.epoch', step)
+        self.assertNotIn('mapMmio(', step)
+        self.assertNotIn('nt01_mic_probe_', step)
+        diag_oids = audio[audio.index('    registerLpassSysctl(gPrmTestOid'):audio.index('}  // namespace')]
+        self.assertIn('"nt01_lpass_probe"', diag_oids)
+        self.assertIn('"nt01_lpass_diag"', diag_oids)
+        self.assertNotIn('CTLFLAG_ANYBODY', audio)
+        adsp = (PKG / 'Nt01AdspProbe.cpp').read_text(encoding='utf-8')
+        self.assertIn('return enqueueAdsp(c, data, length, 0ull, 0ull);', adsp)
+        pump = adsp[adsp.index('void pumpSends()'):adsp.index('bool attachIrqs()')]
+        self.assertLess(pump.index('mach_absolute_time() >= m->deadline'), pump.index('qcom_glink_send'))
+
     def test_test25_ath12k_smmu_msi_and_apple80211_chain(self) -> None:
         modules = (REPO / '.gitmodules').read_text(encoding='utf-8')
         self.assertIn('path = drivers/Ath12kWifi', modules)

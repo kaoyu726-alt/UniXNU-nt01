@@ -25,6 +25,7 @@
 #include "Nt01Aw882xx.h"
 #include "Nt01AudioReach.h"
 #include "Nt01Adsp.h"
+#include "Nt01LpassPrm.h"
 #include "Nt01AudioAbi.h"
 
 extern "C" {
@@ -156,6 +157,30 @@ struct sysctl_oid gLaneMaskOid, gSyncModeOid, gDataDelayOid;
 volatile uint32_t gTdmLaneMask = NT01_AR_TDM_DEFAULT_LANE_MASK;
 volatile uint32_t gTdmSyncMode = NT01_AR_TDM_DEFAULT_SYNC_MODE;
 volatile uint32_t gTdmDataDelay = NT01_AR_TDM_DEFAULT_DATA_DELAY;
+
+// Separate APPS route and mailbox: PRM replies never enter the speaker RX ring.
+constexpr uint32_t kPrmPort = 0x2002u;
+constexpr uint32_t kPrmTimeoutMs = 300u;
+static_assert(kPrmPort != NT01_AR_PORT && NT01_PRM_MAX_REQUEST <= NT01_ADSP_MAX_MESSAGE,
+              "PRM has an independent source port and fits one GLINK message");
+struct PrmReport {
+    uint64_t epoch;
+    uint32_t token, pending, firmware;
+    uint32_t held;
+    int result, acquire, release;
+};
+struct PrmDiagnostic {
+    Nt01PrmLease lease;       // audio worker only
+    uint64_t epoch;           // fixed for the current lease, audio worker only
+    volatile uint32_t command; // 0 idle, 1 test, 2 retry known release, 3 executing
+    Nt01PrmRequest match;     // mailbox below, protected by audio stateLock
+    uint64_t matchEpoch;
+    uint32_t replyBytes;
+    uint8_t reply[NT01_PRM_MAX_REPLY];
+    PrmReport report;
+};
+PrmDiagnostic gPrm;
+struct sysctl_oid gPrmTestOid, gPrmDiagOid;
 
 void setStage(int32_t s) { __atomic_store_n(&nt01_audio_stats[0], s, __ATOMIC_RELEASE); }
 
@@ -641,9 +666,29 @@ void onGlinkState(void *, int up) {
     wakeWorker();
 }
 
+bool isPrmRx(const uint8_t *data, uint32_t length) {
+    return length >= NT01_GPR_HEADER_BYTES && data[12] == (kPrmPort & 0xffu) &&
+           data[13] == (kPrmPort >> 8u) && data[14] == 0u && data[15] == 0u;
+}
+
+// Caller holds stateLock. First terminal reply wins; the worker consumes it.
+void acceptPrmRx(const uint8_t *data, uint32_t length) {
+    if (!gPrm.match.token || length > sizeof(gPrm.reply) || gPrm.replyBytes ||
+        gPrm.matchEpoch != nt01_adsp_channel_epoch(g.chan) ||
+        nt01_prm_reply(data, length, &gPrm.match, nullptr) == Nt01PrmIgnoreReply) return;
+    memcpy(gPrm.reply, data, length);
+    gPrm.replyBytes = length;
+    IOLockWakeup(g.stateLock, &g.rxCount, false);
+}
+
 void onGlinkReceive(void *, const uint8_t *data, uint32_t length) {
     if (!data || !length || length > NT01_AR_MAX_PACKET || !g.stateLock) return;
     IOLockLock(g.stateLock);
+    if (isPrmRx(data, length)) {
+        acceptPrmRx(data, length);
+        IOLockUnlock(g.stateLock);
+        return;
+    }
     if (g.rxCount < kArRingCount) {
         RxMsg &slot = g.rxRing[(g.rxHead + g.rxCount) % kArRingCount];
         slot.length = length;
@@ -780,6 +825,103 @@ bool runCommand(uint32_t len, const uint8_t *packet, uint32_t opcode, uint32_t t
             return true;
         }
         g.unmatchedRx += 1u;
+    }
+}
+
+// Caller holds stateLock; retire the matcher only on a terminal reply.
+uint32_t takePrmReply(uint8_t *reply, uint32_t cap) {
+    const uint32_t n = gPrm.replyBytes;
+    if (!n || n > cap || gPrm.matchEpoch != nt01_adsp_channel_epoch(g.chan)) return 0u;
+    memcpy(reply, gPrm.reply, n);
+    gPrm.replyBytes = 0u;
+    gPrm.match.token = 0u;
+    return n;
+}
+
+Nt01PrmXferResult exchangePrm(void *, const Nt01PrmRequest *req, const uint8_t *out,
+                             uint32_t size, uint8_t *reply, uint32_t cap, uint32_t *received) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kPrmTimeoutMs, kMillisecondScale, &deadline);
+    *received = 0u;
+    IOLockLock(g.stateLock);
+    gPrm.match = *req;
+    gPrm.matchEpoch = gPrm.epoch;
+    gPrm.replyBytes = 0u;
+    IOLockUnlock(g.stateLock);
+    if (nt01_adsp_send_until(g.chan, out, size, gPrm.epoch, deadline) != 0) {
+        IOLockLock(g.stateLock);
+        gPrm.match.token = 0u;
+        IOLockUnlock(g.stateLock);
+        return Nt01PrmXferNotSent;
+    }
+
+    IOLockLock(g.stateLock);
+    for (;;) {
+        *received = takePrmReply(reply, cap);
+        if (*received || mach_absolute_time() >= deadline ||
+            nt01_adsp_channel_epoch(g.chan) != gPrm.epoch) break;
+        (void)IOLockSleepDeadline(g.stateLock, &g.rxCount, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(g.stateLock);
+    // Keep the matcher after timeout. Do not repeat an indeterminate command.
+    return *received ? Nt01PrmXferReply : Nt01PrmXferUnknown;
+}
+
+enum { kPrmOutputBusy = -20, kPrmNotReady = -21, kPrmLinkChanged = -22 };
+
+void updatePrmReport(int rc) {
+    const Nt01PrmLease &l = gPrm.lease;
+    IOLockLock(g.stateLock);
+    gPrm.report = {gPrm.epoch, l.last_token, l.pending.token, l.firmware_status,
+                   l.held, rc, l.start_error, l.cleanup_error};
+    IOLockUnlock(g.stateLock);
+}
+
+void stepPrmDiagnostic(uint32_t mode) {
+    const uint32_t requested = __atomic_load_n(&gPrm.command, __ATOMIC_ACQUIRE);
+    if (!requested && !gPrm.lease.pending.token) return;
+    const uint64_t epoch = nt01_adsp_channel_epoch(g.chan);
+    const bool ready = mode >= 2u && g.spfReady && (epoch & 1u);
+    const bool idle = !g.running && !g.graphsRunning && !g.inFlight && !g.poweredMask &&
+        !__atomic_load_n(&g.wantOutput, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g.toneSel, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g.wantReprobe, __ATOMIC_ACQUIRE);
+    if (requested) {
+        __atomic_store_n(&gPrm.command, 3u, __ATOMIC_RELEASE);
+        int rc;
+        if ((gPrm.lease.held || gPrm.lease.pending.token) && epoch != gPrm.epoch) rc = kPrmLinkChanged;
+        else if (!ready) rc = kPrmNotReady;
+        else if (!idle) rc = kPrmOutputBusy;
+        else if (requested == 2u) rc = gPrm.lease.held || gPrm.lease.pending.token
+                                      ? nt01_prm_release(&gPrm.lease) : Nt01PrmInvalid;
+        else if (gPrm.lease.held || gPrm.lease.pending.token) rc = Nt01PrmBusy;
+        else {
+            gPrm.epoch = epoch;
+            const Nt01PrmIo io = {nullptr, kPrmPort, exchangePrm};
+            rc = nt01_prm_acquire(&gPrm.lease, &io);
+            if (rc == Nt01PrmOk) rc = nt01_prm_release(&gPrm.lease);
+        }
+        updatePrmReport(rc);
+        __atomic_store_n(&gPrm.command, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    if (epoch != gPrm.epoch) {
+        updatePrmReport(kPrmLinkChanged);
+    } else if (ready && idle) {
+        uint8_t reply[NT01_PRM_MAX_REPLY];
+        IOLockLock(g.stateLock);
+        const uint32_t n = takePrmReply(reply, sizeof(reply));
+        IOLockUnlock(g.stateLock);
+        if (n) {
+            const bool wasAcquire = gPrm.lease.pending.enable != 0u;
+            const auto r = nt01_prm_late_reply(&gPrm.lease, reply, n);
+            // If a late RELEASE was explicitly rejected, do not reissue
+            // automatically. Retry is a distinct idle-only operator action.
+            const int rc = (r == Nt01PrmOk || (r == Nt01PrmDspRejected && wasAcquire))
+                            ? nt01_prm_release(&gPrm.lease) : r;
+            updatePrmReport(rc);
+        }
     }
 }
 
@@ -1325,6 +1467,7 @@ void audioWorker(void *, wait_result_t) {
     }
 
     for (;;) {
+        stepPrmDiagnostic(mode);
         stepAudioStateMachine(mode);
         const uint32_t tone = __atomic_load_n(&g.toneSel, __ATOMIC_RELAXED);
         const uint32_t want = __atomic_load_n(&g.wantOutput, __ATOMIC_RELAXED);
@@ -1482,6 +1625,49 @@ int audioReprobeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *r
     return val == 0 ? 0 : EINVAL;
 }
 
+int lpassTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = 0;
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr || !val) return err;
+    if (val < 1 || val > 2) return EINVAL;
+    if (!g.stateLock || __atomic_load_n(&gAudioMode, __ATOMIC_ACQUIRE) < 2u) return ENXIO;
+    uint32_t idle = 0u;
+    if (!__atomic_compare_exchange_n(&gPrm.command, &idle, static_cast<uint32_t>(val), false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
+    wakeWorker();
+    return 0;
+}
+
+int lpassDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    PrmReport p{};
+    if (g.stateLock) {
+        IOLockLock(g.stateLock);
+        p = gPrm.report;
+        IOLockUnlock(g.stateLock);
+    }
+    char buf[224];
+    snprintf(buf, sizeof(buf),
+             "scope=prm-only cmd=%u epoch=%llu up=%u seq=%u rc=%d acquire=%d release=%d "
+             "held=%u pending=%u fw=%08x",
+             (unsigned)__atomic_load_n(&gPrm.command, __ATOMIC_ACQUIRE),
+             (unsigned long long)p.epoch, (unsigned)__atomic_load_n(&g.chanUp, __ATOMIC_ACQUIRE),
+             p.token, p.result, p.acquire, p.release, p.held, p.pending, p.firmware);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+void registerLpassSysctl(struct sysctl_oid &oid, const char *name, const char *desc, int kind,
+                        const char *fmt, int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *)) {
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(kind | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = name;
+    oid.oid_handler = handler;
+    oid.oid_fmt = fmt;
+    oid.oid_descr = desc;
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
 void registerAudioSysctls() {
     if (__atomic_exchange_n(&gSysctlRegistered, 1u, __ATOMIC_ACQ_REL)) return;
 
@@ -1532,6 +1718,10 @@ void registerAudioSysctls() {
     gReprobeOid.oid_descr = "Write 1 to re-run AW882xx read-only probe / ACF init asynchronously";
     gReprobeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gReprobeOid);
+    registerLpassSysctl(gPrmTestOid, "nt01_lpass_probe", "LPASS: 1 vote then release, 2 retry known cleanup",
+                      CTLTYPE_INT | CTLFLAG_RW, "I", lpassTestSysctl);
+    registerLpassSysctl(gPrmDiagOid, "nt01_lpass_diag", "LPASS PRM-only probe results",
+                      CTLTYPE_STRING | CTLFLAG_RD, "A", lpassDiagSysctl);
 }
 
 }  // namespace
