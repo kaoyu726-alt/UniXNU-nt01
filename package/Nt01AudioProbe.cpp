@@ -122,6 +122,8 @@ struct AudioState {
     uint64_t lastDonePeriods;
     uint32_t graphFailCount, pendingAnchorSet, bufsPrepared;
     uint32_t tdmPinCfg[3], tdmPinOnes[3], tdmPinSamples;
+    uint32_t tdmPinEdges[3], tdmPinTicks[3];
+    uint32_t tdmIdleOnes[3], tdmIdleEdges[3], tdmIdleTicks[3];
     uint64_t pendingAnchor, spfNextRetryMs;
 
     // Control flags (written only via __atomic from sysctls / UserClient).
@@ -396,18 +398,30 @@ void setupTdmPins() {
     }
 }
 
-// Burst-sample TLMM GPIO_IN/IO (+4) for SCK/WS/DOUT 64 times while a tone is playing:
-// bit0 = actual pad level. Mix of 0 and 1 means the pin is toggling (BCLK/WS alive).
+// Burst-sample TLMM GPIO_IN/IO (+4) for SCK/WS/DOUT 256 times: bit0 = actual pad level.
+// ones = number of high samples, edges = 0<->1 transitions, ticks = mach_absolute_time delta
+// of the burst. Mixed ones + edges*2/ticks*tbfreq gives the real pin frequency estimate
+// (SCK should be ~6.144 MHz, WS ~48 kHz); all-zero edges = dead pin.
 void sampleTdmPins() {
     if (!g.tlmmTdm.va) return;
     const uint32_t pins[3] = {NT01_TDM_SCK_GPIO, NT01_TDM_WS_GPIO, NT01_TDM_DOUT_GPIO};
     for (unsigned i = 0u; i < 3u; ++i) {
         const uint32_t off = ((pins[i] - 120u) * 0x1000u) + 4u;
-        uint32_t ones = 0u;
-        for (unsigned n = 0u; n < 64u; ++n) ones += rd32(g.tlmmTdm.va, off) & 1u;
+        const uint64_t t0 = mach_absolute_time();
+        uint32_t prev = rd32(g.tlmmTdm.va, off) & 1u;
+        uint32_t ones = prev, edges = 0u;
+        for (unsigned n = 1u; n < 256u; ++n) {
+            const uint32_t v = rd32(g.tlmmTdm.va, off) & 1u;
+            ones += v;
+            if (v != prev) edges += 1u;
+            prev = v;
+        }
+        const uint64_t t1 = mach_absolute_time();
         g.tdmPinOnes[i] = ones;
+        g.tdmPinEdges[i] = edges;
+        g.tdmPinTicks[i] = static_cast<uint32_t>(t1 - t0);
     }
-    g.tdmPinSamples = 64u;
+    g.tdmPinSamples = 256u;
 }
 
 unsigned smmuAddrBits(unsigned code) {
@@ -1222,6 +1236,13 @@ void audioWorker(void *, wait_result_t) {
     probeAndInitAmps(mode >= 2u);
     if (mode >= 2u && g.activeMask) {
         setupTdmPins();
+        // Idle baseline snapshot (no graph running yet) to compare against tone-time samples.
+        sampleTdmPins();
+        for (unsigned i = 0u; i < 3u; ++i) {
+            g.tdmIdleOnes[i] = g.tdmPinOnes[i];
+            g.tdmIdleEdges[i] = g.tdmPinEdges[i];
+            g.tdmIdleTicks[i] = g.tdmPinTicks[i];
+        }
         (void)setupSmmu();
         if (!g.smmuOk) setStage(-12);
     }
@@ -1288,7 +1309,8 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              "go=%u gr=%u h=%x step=%u gSt=%x serr=%x sm=%x snt=%u "
              "dn=%u fl=%u we=%u os=%u rs=%u tls=%u pk=%u ie=%u "
              "ierr=%x urx=%u tn=%u rm=%u gn=%u cbW=%llu cbR=%llu "
-             "pcfg=%04x/%04x/%04x pone=%u/%u/%u pns=%u",
+             "pcfg=%04x/%04x/%04x pone=%u/%u/%u pns=%u "
+             "pedge=%u/%u/%u ptk=%u/%u/%u iedge=%u/%u/%u ione=%u/%u/%u",
              (unsigned)__atomic_load_n(&gAudioMode, __ATOMIC_RELAXED),
              (int)__atomic_load_n(&nt01_audio_stats[0], __ATOMIC_RELAXED),
              (unsigned)g.i2cReady,
@@ -1338,7 +1360,11 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              (unsigned long long)(g.cb ? __atomic_load_n(&g.cb->out_read_frame, __ATOMIC_RELAXED) : 0ull),
              (unsigned)g.tdmPinCfg[0], (unsigned)g.tdmPinCfg[1], (unsigned)g.tdmPinCfg[2],
              (unsigned)g.tdmPinOnes[0], (unsigned)g.tdmPinOnes[1], (unsigned)g.tdmPinOnes[2],
-             (unsigned)g.tdmPinSamples);
+             (unsigned)g.tdmPinSamples,
+             (unsigned)g.tdmPinEdges[0], (unsigned)g.tdmPinEdges[1], (unsigned)g.tdmPinEdges[2],
+             (unsigned)g.tdmPinTicks[0], (unsigned)g.tdmPinTicks[1], (unsigned)g.tdmPinTicks[2],
+             (unsigned)g.tdmIdleEdges[0], (unsigned)g.tdmIdleEdges[1], (unsigned)g.tdmIdleEdges[2],
+             (unsigned)g.tdmIdleOnes[0], (unsigned)g.tdmIdleOnes[1], (unsigned)g.tdmIdleOnes[2]);
     (void)oid;
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
