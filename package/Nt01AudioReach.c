@@ -9,6 +9,7 @@
 #define NT01_PARAM_MODULE_PROP      0x08001003u
 #define NT01_PARAM_MODULE_CONN      0x08001004u
 #define NT01_PARAM_SG_LIST          0x08001005u
+#define NT01_PARAM_RD_SHMEM         0x08001007u
 #define NT01_PARAM_PCM_OUTPUT       0x08001008u
 #define NT01_PARAM_MEDIA_FORMAT     0x0800100Cu
 #define NT01_PROP_SG_PERF           0x0800100Eu
@@ -22,6 +23,7 @@
 #define NT01_PARAM_HW_EP_MF         0x08001017u
 #define NT01_PARAM_FRAME_SIZE_FACTOR 0x08001018u
 #define NT01_PARAM_TDM_INTF         0x0800101Bu
+#define NT01_PARAM_CODEC_DMA_INTF   0x08001063u
 #define NT01_PARAM_TDM_LANE         0x0800106Au
 #define NT01_PARAM_HW_INTF_CLK      0x0800113Cu
 #define NT01_PARAM_HW_EP_POWER_MODE 0x08001176u
@@ -31,12 +33,15 @@
 #define NT01_DIR_TX                 1u
 #define NT01_DIR_RX                 2u
 #define NT01_SCENARIO_PLAYBACK      1u
+#define NT01_SCENARIO_RECORD        2u
 #define NT01_POS_STREAM             1u
+#define NT01_POS_GLOBAL_DEVICE      4u
 #define NT01_DOMAIN_ADSP            2u
 #define NT01_STACK_BYTES            8192u
 #define NT01_OUT_PORT               1u
 #define NT01_IN_PORT                2u
 #define NT01_LPAIF_MAIN             0u
+#define NT01_LPAIF_RXTX             1u
 #define NT01_TDM_PRIMARY            0u
 #define NT01_TDM_SYNC_SRC_INTERNAL  1u
 #define NT01_TDM_CLK_FREQ           6144000u
@@ -51,7 +56,7 @@ typedef struct {
 } Nt01W;
 
 static void put8(Nt01W *w, uint32_t v) {
-    if (w->n + 1u > w->cap) { w->bad = 1; return; }
+    if (w->bad || w->n >= w->cap) { w->bad = 1; return; }
     w->p[w->n++] = (uint8_t)v;
 }
 static void put16(Nt01W *w, uint32_t v) { put8(w, v); put8(w, v >> 8u); }
@@ -273,20 +278,21 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
     return finish(&w);
 }
 
-static void pcm_output(Nt01W *w, uint32_t iid, uint32_t interleaving) {
+static void pcm_output(Nt01W *w, uint32_t iid, uint16_t bits, uint16_t channels,
+                       uint16_t interleaving, const uint8_t *map) {
     const uint32_t at = param_begin(w, iid, NT01_PARAM_PCM_OUTPUT);
-    put32(w, 1);
+    put32(w, 1u); /* fixed-point PCM */
     put32(w, NT01_MEDIA_PCM);
-    put32(w, (16u + NT01_AR_TDM_SLOTS + 3u) & ~3u);
-    put16(w, NT01_AR_TDM_BITS);
-    put16(w, 1);
-    put16(w, NT01_AR_TDM_BITS);
-    put16(w, NT01_AR_TDM_BITS - 1u);
-    put16(w, 1);
+    put32(w, (16u + channels + 3u) & ~3u);
+    put16(w, bits);
+    put16(w, 1u); /* LSB aligned */
+    put16(w, bits);
+    put16(w, bits - 1u);
+    put16(w, 1u); /* little endian */
     put16(w, interleaving);
-    put16(w, 0);
-    put16(w, NT01_AR_TDM_SLOTS);
-    for (unsigned i = 0; i < NT01_AR_TDM_SLOTS; ++i) put8(w, i + 1u);
+    put16(w, 0u);
+    put16(w, channels);
+    for (unsigned i = 0; i < channels; ++i) put8(w, map[i]);
     param_end(w, at);
 }
 
@@ -294,8 +300,9 @@ uint32_t nt01_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_
     Nt01W w;
     begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    pcm_output(&w, NT01_AR_IID_PLAY_DEC, NT01_INTERLEAVED);
-    pcm_output(&w, NT01_AR_IID_PLAY_CNV, NT01_DEINTERLEAVED_UNPACKED);
+    static const uint8_t map[NT01_AR_TDM_SLOTS] = {1u, 2u, 3u, 4u};
+    pcm_output(&w, NT01_AR_IID_PLAY_DEC, NT01_AR_TDM_BITS, NT01_AR_TDM_SLOTS, NT01_INTERLEAVED, map);
+    pcm_output(&w, NT01_AR_IID_PLAY_CNV, NT01_AR_TDM_BITS, NT01_AR_TDM_SLOTS, NT01_DEINTERLEAVED_UNPACKED, map);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -365,6 +372,157 @@ uint32_t nt01_ar_write(uint8_t *out, uint32_t capacity, uint32_t token, uint64_t
     put32(&w, 0); put32(&w, 0); put32(&w, 0);
     put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
     return finish(&w);
+}
+
+/* The capture builders below are not called by the playback actor. */
+uint32_t nt01_ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t token) {
+    static const Nt01ArSg sg = {NT01_AR_SG_MIC, NT01_PERF_LOW_LATENCY, NT01_DIR_TX, NT01_SCENARIO_RECORD};
+    static const Nt01ArContainer c = {NT01_AR_SG_MIC, NT01_POS_GLOBAL_DEVICE};
+    static const Nt01ArModule m[] = {{NT01_AR_MOD_CODEC_SOURCE, NT01_AR_IID_MIC_DMA, 0u, 1u}};
+    return graph_open(out, capacity, token, &sg, &c, m, 1u, 0, 0u);
+}
+
+uint32_t nt01_ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t token,
+                                   uint32_t intf_index, uint32_t channel_mask) {
+    /* Mono must select exactly one channel. Do not silently choose an index. */
+    if (!intf_index || !channel_mask || (channel_mask & (channel_mask - 1u))) return 0u;
+    Nt01W w;
+    begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, NT01_AR_IID_MIC_DMA, NT01_PARAM_HW_EP_MF);
+    put32(&w, NT01_AR_RATE);
+    put16(&w, NT01_AR_CAPTURE_BITS);
+    put16(&w, NT01_AR_CAPTURE_CHANNELS);
+    put32(&w, 1u);
+    param_end(&w, at);
+
+    at = param_begin(&w, NT01_AR_IID_MIC_DMA, NT01_PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1u);
+    param_end(&w, at);
+
+    at = param_begin(&w, NT01_AR_IID_MIC_DMA, NT01_PARAM_CODEC_DMA_INTF);
+    put32(&w, NT01_LPAIF_RXTX);
+    put32(&w, intf_index);
+    put32(&w, channel_mask);
+    param_end(&w, at);
+
+    at = param_begin(&w, NT01_AR_IID_MIC_DMA, NT01_PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0u);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t nt01_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t token) {
+    static const Nt01ArSg sg = {NT01_AR_SG_CAPTURE, NT01_PERF_LOW_LATENCY, NT01_DIR_TX, NT01_SCENARIO_RECORD};
+    static const Nt01ArContainer c = {NT01_AR_SG_CAPTURE, NT01_POS_STREAM};
+    static const Nt01ArModule m[] = {
+        {NT01_AR_MOD_PCM_CNV,  NT01_AR_IID_CAP_CNV,   1u, 1u},
+        {NT01_AR_MOD_PCM_ENC,  NT01_AR_IID_CAP_ENC,   1u, 1u},
+        {NT01_AR_MOD_RD_SHMEM, NT01_AR_IID_CAP_SHMEM, 1u, 0u},
+    };
+    static const Nt01ArLink l[] = {
+        {NT01_AR_IID_MIC_DMA, NT01_AR_IID_CAP_CNV},
+        {NT01_AR_IID_CAP_CNV, NT01_AR_IID_CAP_ENC},
+        {NT01_AR_IID_CAP_ENC, NT01_AR_IID_CAP_SHMEM},
+    };
+    return graph_open(out, capacity, token, &sg, &c, m, 3u, l, 3u);
+}
+
+uint32_t nt01_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t token) {
+    Nt01W w;
+    begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    static const uint8_t mono_map[NT01_AR_CAPTURE_CHANNELS] = {3u}; /* front center */
+    pcm_output(&w, NT01_AR_IID_CAP_CNV, NT01_AR_CAPTURE_BITS, NT01_AR_CAPTURE_CHANNELS, NT01_INTERLEAVED, mono_map);
+    pcm_output(&w, NT01_AR_IID_CAP_ENC, NT01_AR_CAPTURE_BITS, NT01_AR_CAPTURE_CHANNELS, NT01_INTERLEAVED, mono_map);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t nt01_ar_config_capture_shmem(uint8_t *out, uint32_t capacity, uint32_t token) {
+    Nt01W w;
+    begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, NT01_AR_IID_CAP_SHMEM, NT01_PARAM_RD_SHMEM);
+    put32(&w, 0u); /* as many whole PCM frames as fit */
+    put32(&w, 0u); /* PCM only: don't request encoder or media-format metadata */
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+static int capture_request_valid(const Nt01ArCaptureRead *read) {
+    /* RD_SHMEM data address is 64-byte aligned and within the 36-bit AP/DSP window. */
+    const uint64_t address_limit = 1ULL << 36u;
+    return read && read->token && read->handle && read->address &&
+           !(read->address & 63u) && read->bytes && !(read->bytes & 1u) &&
+           read->bytes <= NT01_AR_CAPTURE_PERIOD_BYTES && read->address <= address_limit - read->bytes;
+}
+
+uint32_t nt01_ar_read_capture(uint8_t *out, uint32_t capacity, const Nt01ArCaptureRead *read) {
+    if (!capture_request_valid(read)) return 0u;
+    Nt01W w;
+    begin(&w, out, capacity, NT01_AR_IID_CAP_SHMEM, read->token, NT01_AR_OP_READ);
+    put32(&w, (uint32_t)read->address);
+    put32(&w, (uint32_t)(read->address >> 32u));
+    put32(&w, read->handle);
+    put32(&w, read->bytes);
+    for (unsigned i = 0; i < 4u; ++i) put32(&w, 0u); /* no metadata buffer */
+    return finish(&w);
+}
+
+int nt01_ar_parse_capture_done(const uint8_t *in, uint32_t length, Nt01ArCaptureDone *done) {
+    if (!done) return 0;
+    *done = (Nt01ArCaptureDone){0}; /* a malformed update cannot leave an earlier grant usable */
+    if (!in || length < NT01_GPR_HEADER_BYTES || length > NT01_AR_MAX_PACKET) return 0;
+    const uint32_t word = le32(in);
+    const uint32_t header_bytes = ((word >> 4u) & 0xfu) * 4u;
+    if ((word & 0xfu) != 0u || header_bytes < NT01_GPR_HEADER_BYTES ||
+        (word >> 8u) != length || header_bytes > length) return 0;
+    const uint32_t domains = le32(in + 4u) & 0xffffu;
+    if (domains != (NT01_GPR_DOMAIN_APPS | (NT01_GPR_DOMAIN_ADSP << 8u)) ||
+        le32(in + 8u) != NT01_AR_IID_CAP_SHMEM || le32(in + 12u) != NT01_AR_PORT ||
+        !le32(in + 16u) || le32(in + 20u) != NT01_AR_OP_READ_DONE) return 0;
+
+    /* Open AudioReach SPF declares a 56-byte payload. Linux q6apm describes
+     * a 60-byte variant inserting a data offset before the timestamp. Require
+     * an entire known layout; never treat an abbreviated reply as a DMA grant. */
+    const uint32_t payload_bytes = length - header_bytes;
+    if (payload_bytes != 56u && payload_bytes != 60u) return 0;
+    const uint8_t *d = in + header_bytes;
+    const uint32_t extra = payload_bytes == 60u ? 4u : 0u;
+    done->address = (uint64_t)le32(d + 4u) | ((uint64_t)le32(d + 8u) << 32u);
+    done->token = le32(in + 16u);
+    done->handle = le32(d + 12u);
+    done->status = le32(d);
+    done->bytes = le32(d + 16u);
+    done->offset = extra ? le32(d + 20u) : 0u;
+    done->timestamp_us_bits = (uint64_t)le32(d + 20u + extra) | ((uint64_t)le32(d + 24u + extra) << 32u);
+    done->flags = le32(d + 28u + extra);
+    done->metadata_bytes = le32(d + 52u + extra);
+    return 1;
+}
+
+uint32_t nt01_ar_copy_capture_stereo(const Nt01ArCaptureRead *read, const Nt01ArCaptureDone *done,
+                                     const uint8_t *dma, uint32_t dma_bytes, int16_t *stereo, uint32_t capacity_frames) {
+    if (!capture_request_valid(read) || !done || !dma || !stereo || done->status ||
+        done->token != read->token || done->handle != read->handle || done->address != read->address ||
+        done->metadata_bytes || !done->bytes || ((done->offset | done->bytes) & 1u) ||
+        dma_bytes < read->bytes || done->offset > read->bytes ||
+        done->bytes > read->bytes - done->offset) return 0u;
+    const uint32_t frames = done->bytes / 2u;
+    if (frames > capacity_frames) return 0u;
+    const uint8_t *mono = dma + done->offset;
+    for (uint32_t i = 0; i < frames; ++i) {
+        const uint32_t bits = mono[2u * i] | ((uint32_t)mono[2u * i + 1u] << 8u);
+        const int16_t sample = (int16_t)((bits & 0x8000u) ? (int32_t)bits - 65536 : (int32_t)bits);
+        stereo[2u * i] = sample;
+        stereo[2u * i + 1u] = sample;
+    }
+    return frames;
 }
 
 int nt01_ar_parse(const uint8_t *in, uint32_t length, Nt01ArAnswer *a) {

@@ -4,6 +4,9 @@
  * packet builders & parser (byte-level layout and <=480B GLINK send cap), GENI I2C
  * 16-bit write state machine, and SDAM EDL reason bit math. Runs in CI static-check.
  */
+#ifdef NDEBUG
+#error "NT01 audio host tests require active assertions"
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -352,6 +355,207 @@ static void testAudioReachPackets(void) {
     assert(nt01_ar_parse(r, 32u, &a) == Nt01ArBad);
 }
 
+static const uint8_t *captureParam(const uint8_t *packet, uint32_t len,
+                                   uint32_t iid, uint32_t id, uint32_t size) {
+    assert(len >= 40u && le32(packet + 36u) == len - 40u);
+    for (uint32_t at = 40u; len - at >= 16u;) {
+        const uint32_t bytes = le32(packet + at + 8u);
+        assert(bytes <= len - at - 16u && !(bytes & 7u));
+        if (le32(packet + at) == iid && le32(packet + at + 4u) == id) {
+            assert(bytes == size && le32(packet + at + 12u) == 0u);
+            return packet + at + 16u;
+        }
+        at += 16u + bytes;
+    }
+    assert(!"missing capture parameter");
+    return NULL;
+}
+
+static void testCaptureCommands(void) {
+    uint8_t b[NT01_AR_MAX_PACKET];
+    const unsigned t = 71u;
+    assert(!nt01_ar_open_mic_device(NULL, sizeof(b), t));
+    assert(!nt01_ar_open_capture_stream(NULL, sizeof(b), t));
+    assert(!nt01_ar_open_capture_stream(b, 0u, t));
+    uint32_t n = nt01_ar_open_mic_device(b, sizeof(b), t);
+    assertGprHeader(b, n, NT01_AR_APM_IID, NT01_AR_OP_GRAPH_OPEN);
+    const uint8_t *sg = captureParam(b, n, 1u, 0x08001001u, 48u);
+    assert(le32(sg + 4u) == 0x4007u && le32(sg + 44u) == 2u); /* record scenario */
+    const uint8_t *container = captureParam(b, n, 1u, 0x08001000u, 64u);
+    assert(le32(container + 4u) == 0x4007u && le32(container + 36u) == 4u); /* global device */
+    const uint8_t *mods = captureParam(b, n, 1u, 0x08001002u, 24u);
+    assert(le32(mods + 12u) == 1u && le32(mods + 16u) == 0x07001024u && le32(mods + 20u) == 0x6070u);
+    const uint8_t *ports = captureParam(b, n, 1u, 0x08001003u, 32u);
+    assert(le32(ports + 20u) == 0u && le32(ports + 24u) == 1u);
+
+    n = nt01_ar_config_mic_device(b, sizeof(b), t, 4u, 1u);
+    assertGprHeader(b, n, NT01_AR_APM_IID, NT01_AR_OP_SET_CFG);
+    assert(n == 152u);
+    const uint8_t *mf = captureParam(b, n, NT01_AR_IID_MIC_DMA, 0x08001017u, 16u);
+    assert(le32(mf) == 48000u && le32(mf + 4u) == 0x00010010u && le32(mf + 8u) == 1u);
+    const uint8_t *intf = captureParam(b, n, NT01_AR_IID_MIC_DMA, 0x08001063u, 16u);
+    assert(le32(intf) == 1u && le32(intf + 4u) == 4u && le32(intf + 8u) == 1u && !le32(intf + 12u));
+    assert(le32(captureParam(b, n, NT01_AR_IID_MIC_DMA, 0x08001018u, 8u)) == 1u);
+    assert(le32(captureParam(b, n, NT01_AR_IID_MIC_DMA, 0x08001176u, 8u)) == 0u);
+    assert(nt01_ar_config_mic_device(b, sizeof(b), t, 0u, 1u) == 0u);
+    assert(nt01_ar_config_mic_device(b, sizeof(b), t, 4u, 0u) == 0u);
+    assert(nt01_ar_config_mic_device(b, sizeof(b), t, 4u, 3u) == 0u);
+    n = nt01_ar_config_mic_device(b, sizeof(b), t, 1u, 2u);
+    assertGprHeader(b, n, NT01_AR_APM_IID, NT01_AR_OP_SET_CFG);
+    intf = captureParam(b, n, NT01_AR_IID_MIC_DMA, 0x08001063u, 16u);
+    assert(le32(intf + 4u) == 1u && le32(intf + 8u) == 2u); /* no unrequested defaults */
+
+    n = nt01_ar_open_capture_stream(b, sizeof(b), t);
+    assertGprHeader(b, n, NT01_AR_APM_IID, NT01_AR_OP_GRAPH_OPEN);
+    sg = captureParam(b, n, 1u, 0x08001001u, 48u);
+    assert(le32(sg + 4u) == 0x4003u && le32(sg + 32u) == 1u && le32(sg + 44u) == 2u);
+    mods = captureParam(b, n, 1u, 0x08001002u, 40u);
+    assert(le32(mods + 12u) == 3u);
+    assert(le32(mods + 16u) == 0x07001003u && le32(mods + 20u) == 0x6022u);
+    assert(le32(mods + 24u) == 0x07001004u && le32(mods + 28u) == 0x6023u);
+    assert(le32(mods + 32u) == 0x07001001u && le32(mods + 36u) == 0x6024u);
+    const uint8_t *links = captureParam(b, n, 1u, 0x08001004u, 56u);
+    assert(le32(links) == 3u && le32(links + 4u) == 0x6070u);
+    const uint32_t chain[] = {0x6070u, 0x6022u, 0x6023u, 0x6024u};
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint8_t *l = links + 4u + 16u * i;
+        assert(le32(l) == chain[i] && le32(l + 4u) == 1u);
+        assert(le32(l + 8u) == chain[i + 1u] && le32(l + 12u) == 2u);
+    }
+    memset(b, 0xa5, sizeof(b));
+    assert(nt01_ar_open_capture_stream(b, n - 1u, t) == 0u);
+    for (unsigned i = n - 1u; i < sizeof(b); ++i) assert(b[i] == 0xa5u);
+
+    n = nt01_ar_config_capture_stream(b, sizeof(b), t);
+    assertGprHeader(b, n, NT01_AR_APM_IID, NT01_AR_OP_SET_CFG);
+    const uint32_t pcm_modules[] = {NT01_AR_IID_CAP_CNV, NT01_AR_IID_CAP_ENC};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint8_t *pcm = captureParam(b, n, pcm_modules[i], 0x08001008u, 32u);
+        assert(le32(pcm) == 1u && le32(pcm + 4u) == 0x09001000u && le32(pcm + 8u) == 20u);
+        assert(le32(pcm + 12u) == 0x00010010u && le32(pcm + 16u) == 0x000f0010u);
+        assert(le32(pcm + 20u) == 0x00010001u && le32(pcm + 24u) == 0x00010000u);
+        assert(le32(pcm + 28u) == 3u); /* mono center */
+    }
+
+    n = nt01_ar_config_capture_shmem(b, sizeof(b), t);
+    assertGprHeader(b, n, NT01_AR_APM_IID, NT01_AR_OP_SET_CFG);
+    assert(n == 64u);
+    const uint8_t *shm = captureParam(b, n, NT01_AR_IID_CAP_SHMEM, 0x08001007u, 8u);
+    assert(le32(shm) == 0u && le32(shm + 4u) == 0u);
+
+    const Nt01ArCaptureRead request = {0x190004000ULL, 42u, 0x91u, 960u};
+    assert(nt01_ar_read_capture(b, sizeof(b), &request) == 56u);
+    assertGprHeader(b, 56u, 0x6024u, 0x0400100Bu);
+    assert(le32(b + 16u) == 42u && le32(b + 24u) == 0x90004000u && le32(b + 28u) == 1u);
+    assert(le32(b + 32u) == 0x91u && le32(b + 36u) == 960u);
+    for (unsigned i = 40u; i < 56u; ++i) assert(!b[i]);
+    assert(nt01_ar_read_capture(b, 55u, &request) == 0u);
+    assert(nt01_ar_read_capture(b, sizeof(b), NULL) == 0u);
+    Nt01ArCaptureRead bad = request;
+    bad.address++;
+    assert(nt01_ar_read_capture(b, sizeof(b), &bad) == 0u);
+    bad.address = (1ULL << 36u) - 64u;
+    assert(nt01_ar_read_capture(b, sizeof(b), &bad) == 0u);
+    bad = request;
+    bad.bytes++;
+    assert(nt01_ar_read_capture(b, sizeof(b), &bad) == 0u);
+    bad = request;
+    bad.token = 0u;
+    assert(nt01_ar_read_capture(b, sizeof(b), &bad) == 0u);
+    bad = request;
+    bad.handle = 0u;
+    assert(nt01_ar_read_capture(b, sizeof(b), &bad) == 0u);
+}
+
+static uint32_t captureReply(uint8_t *b, int offset_field) {
+    const uint32_t header = 24u, extra = offset_field ? 4u : 0u;
+    const uint32_t n = header + 56u + extra;
+    memset(b, 0, n);
+    put32(b, (6u << 4u) | (n << 8u));
+    put32(b + 4u, 3u | (2u << 8u));
+    put32(b + 8u, 0x6024u);
+    put32(b + 12u, 0x2001u);
+    put32(b + 16u, 42u);
+    put32(b + 20u, 0x05001005u);
+    uint8_t *d = b + header;
+    put32(d + 4u, 0x90004000u);
+    put32(d + 8u, 1u);
+    put32(d + 12u, 0x91u);
+    put32(d + 16u, 8u);
+    if (extra) put32(d + 20u, 4u);      /* 4 bytes before the PCM */
+    put32(d + 20u + extra, 0x00112234u);
+    put32(d + 24u + extra, 0x56789abcu);
+    put32(d + 28u + extra, 0x80000000u);
+    return n;
+}
+
+static void testCaptureRepliesAndPcm(void) {
+    const Nt01ArCaptureRead request = {0x190004000ULL, 42u, 0x91u, 960u};
+    uint8_t b[128], dma[NT01_AR_CAPTURE_PERIOD_BYTES];
+    const uint8_t mono[] = {0x00u, 0x80u, 0xffu, 0xffu, 0x00u, 0x00u, 0xffu, 0x7fu};
+    const int16_t expected[] = {INT16_MIN, INT16_MIN, -1, -1, 0, 0, INT16_MAX, INT16_MAX};
+    int16_t out[10];
+    for (int extended = 0; extended <= 1; ++extended) {
+        Nt01ArCaptureDone done = {0};
+        const uint32_t n = captureReply(b, extended);
+        assert(nt01_ar_parse_capture_done(b, n, &done) == 1);
+        assert(done.address == request.address && done.handle == request.handle && done.token == request.token);
+        assert(done.status == 0u && done.bytes == 8u && done.offset == (extended ? 4u : 0u));
+        assert(done.flags == 0x80000000u && done.metadata_bytes == 0u);
+        assert(done.timestamp_us_bits == 0x56789abc00112234ULL);
+        for (uint32_t j = 0; j < n; ++j) assert(nt01_ar_parse_capture_done(b, j, &done) == 0);
+        assert(!nt01_ar_parse_capture_done(b, n + 1u, &done));
+        assert(nt01_ar_parse_capture_done(b, n, &done) == 1);
+
+        memset(dma, 0x44, sizeof(dma));
+        memcpy(dma + done.offset, mono, sizeof(mono));
+        for (unsigned i = 0; i < 10u; ++i) out[i] = 10000;
+        assert(nt01_ar_copy_capture_stereo(&request, &done, dma, sizeof(dma), out, 4u) == 4u);
+        assert(!memcmp(out, expected, sizeof(expected)) && out[8] == 10000 && out[9] == 10000);
+
+        for (unsigned i = 0; i < 10u; ++i) out[i] = 10000;
+        assert(!nt01_ar_copy_capture_stereo(&request, &done, dma, sizeof(dma) - 1u, out, 4u));
+        assert(!nt01_ar_copy_capture_stereo(&request, &done, dma, sizeof(dma), out, 3u));
+        for (unsigned how = 0; how < 10u; ++how) {
+            Nt01ArCaptureDone bad = done;
+            switch (how) {
+            case 0: bad.token++; break;
+            case 1: bad.address += 64u; break;
+            case 2: bad.handle++; break;
+            case 3: bad.status = 1u; break;
+            case 4: bad.bytes = 0u; break;
+            case 5: bad.offset = UINT32_MAX - 1u; break;
+            case 6: bad.bytes = UINT32_MAX - 1u; break;
+            case 7: bad.offset = (uint32_t)sizeof(dma) - 2u; break;
+            case 8: bad.offset |= 1u; break;
+            case 9: bad.metadata_bytes = 4u; break;
+            }
+            assert(!nt01_ar_copy_capture_stereo(&request, &bad, dma, sizeof(dma), out, 4u));
+        }
+        for (unsigned i = 0; i < 10u; ++i) assert(out[i] == 10000);
+
+        /* A malformed reply must not leave the previous DMA grant usable. */
+        put32(b + 8u, 0x6001u); /* playback is not allowed to finish capture DMA */
+        assert(!nt01_ar_parse_capture_done(b, n, &done) && !done.token && !done.bytes);
+        assert(!nt01_ar_copy_capture_stereo(&request, &done, dma, sizeof(dma), out, 4u));
+        put32(b + 8u, 0x6024u);
+        put32(b + 12u, 0x2002u);
+        assert(!nt01_ar_parse_capture_done(b, n, &done));
+        put32(b + 12u, 0x2001u);
+        put32(b + 4u, 2u | (3u << 8u));
+        assert(!nt01_ar_parse_capture_done(b, n, &done));
+        put32(b + 4u, 3u | (2u << 8u));
+        put32(b + 16u, 0u);
+        assert(!nt01_ar_parse_capture_done(b, n, &done));
+        put32(b + 16u, 42u);
+        put32(b + 20u, 0x05001004u);
+        assert(!nt01_ar_parse_capture_done(b, n, &done));
+        put32(b + 20u, 0x05001005u);
+        put32(b, (6u << 4u) | (48u << 8u)); /* valid GPR framing but too short for either READ_DONE */
+        assert(!nt01_ar_parse_capture_done(b, 48u, &done));
+    }
+}
+
 static uint32_t geniMockRegs[0x1000u / 4u];
 static uint32_t mockRd(void *ctx, uint32_t reg) { (void)ctx; return geniMockRegs[reg / 4u]; }
 static void mockWr(void *ctx, uint32_t reg, uint32_t val) {
@@ -413,8 +617,10 @@ int main(void) {
     testAwTablesAndSequences();
     testAwMuteWithoutPll();
     testAudioReachPackets();
+    testCaptureCommands();
+    testCaptureRepliesAndPcm();
     testGeniI2c16();
     testEdlReasonMath();
-    printf("test_nt01_audio_c: ALL PASS (ACF/mute, Primary TDM packets, GENI write16, EDL math)\n");
+    printf("test_nt01_audio_c: ALL PASS (ACF/mute, Primary TDM, M1b capture wire/PCM, GENI write16, EDL math)\n");
     return 0;
 }
