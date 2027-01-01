@@ -228,14 +228,14 @@ static void testAudioReachPackets(void) {
         }
     }
     assert(foundTdm);
-    /* PARAM_ID_TDM_LANE_CFG 0x0800106A must explicitly enable lane 0 (lane_mask=1), and
+    /* PARAM_ID_TDM_LANE_CFG 0x0800106A must explicitly enable lane 1 (lane_mask=2, i2s1_data1/GPIO124), and
      * PARAM_ID_HW_INTF_CLK_CFG 0x0800113C must request the 6.144 MHz TDM bit clock. */
     int foundLane = 0, foundClk = 0, foundPwr = 0;
     for (uint32_t at = 24u; at + 24u <= tdmCfgLen; at += 4u) {
         if (le32(b + at) != NT01_AR_IID_SPEAKER_TDM) continue;
         const uint32_t pid = le32(b + at + 4u);
         const uint8_t *p = b + at + 16u;
-        if (pid == 0x0800106Au) { foundLane = 1; assert(p[0] == 1u && p[1] == 0u && p[2] == 0u && p[3] == 0u); }
+        if (pid == 0x0800106Au) { foundLane = 1; assert(p[0] == 2u && p[1] == 0u && p[2] == 0u && p[3] == 0u); }
         if (pid == 0x0800113Cu) { foundClk = 1; assert(le32(p) == 0u && le32(p + 4u) == 6144000u && le32(p + 8u) == 0u && le32(p + 12u) == 0u); }
         if (pid == 0x08001176u) { foundPwr = 1; assert(le32(p) == 0u); }
     }

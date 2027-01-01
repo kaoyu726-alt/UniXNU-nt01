@@ -40,7 +40,7 @@
 #define NT01_TDM_SECONDARY          1u
 #define NT01_TDM_SYNC_SRC_INTERNAL  1u
 #define NT01_TDM_LONG_SYNC_MODE     1u
-#define NT01_TDM_LANE_MASK          1u
+#define NT01_TDM_LANE_MASK          2u
 #define NT01_TDM_CLK_FREQ           6144000u
 #define NT01_INTERLEAVED            1u
 #define NT01_DEINTERLEAVED_UNPACKED 3u
@@ -222,8 +222,9 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
     param_end(&w, at);
 
     /* PARAM_ID_TDM_LANE_CFG (0x0800106A) - param_id_tdm_lane_cfg_t { u16 lane_mask; u16 reserved; }:
-     * explicitly enable physical lane 0 only (GPIO124 / i2s1_data1). The earlier bug sent
-     * put32(2) here which decoded as lane_mask=2 (lane 1) and disabled the only wired lane. */
+     * lane 1 only: DT maps tdm1_dout to i2s1_data1 (GPIO124), i.e. the second data line.
+     * 6d7ce250 diag showed SCK toggling and WS=48kHz but DOUT (GPIO124) constant high with
+     * lane_mask=1 -> lane 0 was enabled instead of the wired lane 1. */
     at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_LANE);
     put16(&w, NT01_TDM_LANE_MASK);
     put16(&w, 0u);
