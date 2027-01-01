@@ -28,7 +28,9 @@ typedef struct {
     uint16_t val;
 } Call;
 
+enum ClockFault { kClockOk, kNoClock, kLoseClockAfterAmpEnable, kFailReadAfterAmpEnable };
 static struct {
+    enum ClockFault clockFault;
     uint16_t id[4];
     uint16_t regs[4][256];
     uint16_t sysstSim[4];
@@ -54,6 +56,12 @@ static int mockRead16(void *ctx, uint8_t addr, uint8_t reg, uint16_t *out) {
         return 0;
     }
     if (reg == NT01_AW882XX_REG_SYSST) {
+        const int ampEnabled = !(bus.regs[i][NT01_AW882XX_REG_SYSCTRL] & NT01_AW882XX_SYSCTRL_AMPPD);
+        if (bus.clockFault == kFailReadAfterAmpEnable && ampEnabled) return -3;
+        if (bus.clockFault == kNoClock || (bus.clockFault == kLoseClockAfterAmpEnable && ampEnabled)) {
+            *out = 0x0020u;  /* 0x2113 NOCLKS */
+            return 0;
+        }
         *out = bus.sysstSim[i];
         return 0;
     }
@@ -187,6 +195,34 @@ static void testAwTablesAndSequences(void) {
     assert(nt01_aw882xx_init_amp(io, 4u, 0x1852u, 0u) == -1);
 }
 
+static void testAwMuteWithoutPll(void) {
+    const uint16_t mutes = NT01_AW882XX_SYSCTRL_HMUTE | NT01_AW882XX_SYSCTRL_ULS_HMUTE;
+    assert(nt01_aw_pll_locked(NT01_AW88394_ID, 0x0311u));
+    assert(!nt01_aw_pll_locked(NT01_AW88394_ID, 0x0020u));
+    assert(!nt01_aw_pll_locked(NT01_AW88394_ID, 0x0331u)); /* NOCLKS overrides PLLS|CLKS */
+    for (int fault = kNoClock; fault <= kFailReadAfterAmpEnable; ++fault) {
+        memset(&bus, 0, sizeof(bus));
+        bus.present[0] = 1;
+        bus.id[0] = NT01_AW88394_ID;
+        assert(nt01_aw882xx_init_amp(&kMockIo, 0u, bus.id[0], 0u) == 0);
+        bus.clockFault = (enum ClockFault)fault;
+        bus.nlog = 0;
+        uint16_t st = 0u;
+        int pllOk = 1;
+        assert(nt01_aw882xx_power_up_amp(&kMockIo, 0u, bus.id[0], &st, &pllOk) == NT01_AW_ERR_PLL_UNLOCKED);
+        assert(pllOk == 0);
+        if (fault != kFailReadAfterAmpEnable) assert(st == 0x0020u);
+        for (int n = 0; n < bus.nlog; ++n) {
+            const Call *c = &bus.log[n];
+            if (!c->is_write || c->reg != NT01_AW882XX_REG_SYSCTRL) continue;
+            assert((c->val & mutes) == mutes);
+            if (fault == kNoClock) assert((c->val & NT01_AW882XX_SYSCTRL_AMPPD) != 0u);
+        }
+        assert((bus.regs[0][NT01_AW882XX_REG_SYSCTRL] & (mutes | NT01_AW882XX_SYSCTRL_AMPPD)) ==
+               (mutes | NT01_AW882XX_SYSCTRL_AMPPD));
+    }
+}
+
 static void assertGprHeader(const uint8_t *b, uint32_t len, uint32_t dstPort, uint32_t opcode) {
     assert(len >= 24u && len <= NT01_SEND_LIMIT);
     const uint32_t w0 = le32(b);
@@ -210,25 +246,39 @@ static void testAudioReachPackets(void) {
 
     assert(testPacket(b, nt01_ar_open_speaker_device(b, sizeof(b), 12u), 1u, NT01_AR_OP_GRAPH_OPEN) > 24u);
     /* Interface SET_CFG has only TDM_INTF (28-byte body rounded to 32). */
-    assert(testPacket(b, nt01_ar_config_speaker_interface(b, sizeof(b), 13u), 1u, NT01_AR_OP_SET_CFG) == 88u);
+    assert(testPacket(b, nt01_ar_config_speaker_interface(
+               b, sizeof(b), 13u, NT01_AR_TDM_DEFAULT_SYNC_MODE, NT01_AR_TDM_DEFAULT_DATA_DELAY), 1u, NT01_AR_OP_SET_CFG) == 88u);
     assert(le32(b + 16u) == 13u && le32(b + 36u) == 48u);
     assert(le32(b + 40u) == NT01_AR_IID_SPEAKER_TDM && le32(b + 44u) == 0x0800101Bu);
     assert(le32(b + 48u) == 32u && le32(b + 52u) == 0u);
     const uint8_t *p = b + 56u;
-    assert(le32(p) == 0u && le32(p + 4u) == 1u);     /* main LPAIF, secondary TDM */
+    assert(le32(p) == 0u && le32(p + 4u) == 0u);   /* main LPAIF, Primary TDM */
     assert(le32(p + 8u) == 0x00010001u);           /* internal sync, ctrl_data_out_enable */
     assert(le32(p + 12u) == 0x0fu);                /* slot mask */
     assert(le32(p + 16u) == 0x00200004u);          /* 4 slots x 32 bits */
-    assert(le32(p + 20u) == 1u);                   /* long sync, no inversion */
-    assert(le32(p + 24u) == 1u && le32(p + 28u) == 0u); /* 1 BCLK delay, reserved/pad zero */
+    assert(le32(p + 20u) == 0u);                   /* short sync, no inversion */
+    assert(le32(p + 24u) == 0u && le32(p + 28u) == 0u); /* no delay, reserved/pad zero */
+    for (uint16_t sync = 0; sync <= 1u; ++sync) {
+        for (uint16_t delay = 0; delay <= 1u; ++delay) {
+            assert(testPacket(b, nt01_ar_config_speaker_interface(b, sizeof(b), 113u, sync, delay),
+                              1u, NT01_AR_OP_SET_CFG) == 88u);
+            assert(le32(p + 4u) == 0u && le32(p + 20u) == sync && le32(p + 24u) == delay);
+        }
+    }
+    assert(nt01_ar_config_speaker_interface(b, sizeof(b), 113u, 2u, 0u) == 0u);
+    assert(nt01_ar_config_speaker_interface(b, sizeof(b), 113u, 0u, 2u) == 0u);
 
     /* A separate token and exactly one parameter make this ACK lane-specific. */
-    assert(testPacket(b, nt01_ar_config_speaker_lane(b, sizeof(b), 113u), 1u, NT01_AR_OP_SET_CFG) == 64u);
+    assert(testPacket(b, nt01_ar_config_speaker_lane(b, sizeof(b), 113u, NT01_AR_TDM_DEFAULT_LANE_MASK), 1u, NT01_AR_OP_SET_CFG) == 64u);
     assert(le32(b + 16u) == 113u && le32(b + 36u) == 24u);
     assert(le32(b + 40u) == NT01_AR_IID_SPEAKER_TDM && le32(b + 44u) == 0x0800106Au);
     assert(le32(b + 48u) == 8u && le32(b + 52u) == 0u);
     assert(le32(b + 56u) == 2u && le32(b + 60u) == 0u); /* mask, reserved and pad */
-    assert(nt01_ar_config_speaker_lane(b, 63u, 113u) == 0u);
+    assert(nt01_ar_config_speaker_lane(b, sizeof(b), 113u, 1u) == 64u);
+    assert(le32(b + 56u) == 1u && le32(b + 60u) == 0u);
+    assert(nt01_ar_config_speaker_lane(b, sizeof(b), 113u, 0u) == 0u);
+    assert(nt01_ar_config_speaker_lane(b, sizeof(b), 113u, 3u) == 0u);
+    assert(nt01_ar_config_speaker_lane(b, 63u, 113u, 2u) == 0u);
 
     /* The tail keeps clock, media, frame and power, in order and without lane. */
     const uint32_t tailLen = testPacket(b, nt01_ar_config_speaker_device(b, sizeof(b), 114u), 1u, NT01_AR_OP_SET_CFG);
@@ -361,9 +411,10 @@ static void testEdlReasonMath(void) {
 
 int main(void) {
     testAwTablesAndSequences();
+    testAwMuteWithoutPll();
     testAudioReachPackets();
     testGeniI2c16();
     testEdlReasonMath();
-    printf("test_nt01_audio_c: ALL PASS (ACF sequences, AudioReach packets, GENI write16, EDL math)\n");
+    printf("test_nt01_audio_c: ALL PASS (ACF/mute, Primary TDM packets, GENI write16, EDL math)\n");
     return 0;
 }

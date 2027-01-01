@@ -4,7 +4,7 @@
 //     with NT01 factory ACF profiles and PID-aware status masks (never hard-rejects non-0x2113).
 //   - Apps SMMU Stage-1 context-bank mapping (same proven scheme as Nt01WifiRuntime) at IOVA
 //     0x90000000 for the 128 KiB ADSP period arena; strict SMR/bank conflict checks.
-//   - Secondary TDM pins GPIO121 (SCK), GPIO123 (WS), GPIO124 (DOUT) at TLMM func 1.
+//   - Primary TDM GPIO126/129/127/128 (SCK/WS/DIN/DOUT) at TLMM func 1.
 //   - AudioReach over GLINK "adsp_apps" (intent 512x20, open_now=0) on src_port 0x2001.
 //   - Single-thread actor state machine: sysctls and IOUserClient only flip flags and wake.
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -50,6 +50,18 @@ constexpr uint32_t kRingFrames = NT01_AUDIO_RING_FRAMES;
 constexpr uint64_t kAudioIova = 0x90000000ULL;  // 2 MiB aligned, private context bank, outside Wi-Fi IOVA
 constexpr uint16_t kAudioSids[3] = {0x1001u, 0x1081u, 0x1061u};
 constexpr uint32_t kArRingCount = 64u;
+constexpr uint32_t kTdmPins[] = {NT01_TDM_SCK_GPIO, NT01_TDM_WS_GPIO,
+                                 NT01_TDM_DIN_GPIO, NT01_TDM_DOUT_GPIO};
+constexpr unsigned kTdmPinCount = sizeof(kTdmPins) / sizeof(kTdmPins[0]);
+constexpr uint32_t kTdmPinMux = (1u << 2u) | (3u << 6u);  // func 1, 8 mA, no pull
+constexpr uint32_t tdmPinOffset(uint32_t pin) {
+    return pin * 0x1000u - NT01_TDM_TLMM_OFFSET;
+}
+static_assert(tdmPinOffset(NT01_TDM_SCK_GPIO) <= NT01_TDM_TLMM_SIZE - 8u &&
+              tdmPinOffset(NT01_TDM_WS_GPIO) <= NT01_TDM_TLMM_SIZE - 8u &&
+              tdmPinOffset(NT01_TDM_DIN_GPIO) <= NT01_TDM_TLMM_SIZE - 8u &&
+              tdmPinOffset(NT01_TDM_DOUT_GPIO) <= NT01_TDM_TLMM_SIZE - 8u,
+              "Primary TDM GPIO_CFG and GPIO_IN/IO must fit in the TLMM map");
 constexpr uint32_t kHubClkCfg = (2u << 4) | 1u;                       // 0x21 (400 kHz Hub)
 constexpr uint32_t kHubSclCounters = (7u << 20) | (10u << 10) | 24u;  // 0x00702818
 
@@ -122,9 +134,10 @@ struct AudioState {
     uint64_t lastProgressMs, lastStatusMs, idleSinceMs, lastRetryMs, lastOutWriteChangeMs, lastOutWrittenSeen, outputStartMs;
     uint64_t lastDonePeriods;
     uint32_t graphFailCount, pendingAnchorSet, bufsPrepared;
-    uint32_t tdmPinCfg[3], tdmPinOnes[3], tdmPinSamples;
-    uint32_t tdmPinEdges[3], tdmPinTicks[3];
-    uint32_t tdmIdleOnes[3], tdmIdleEdges[3], tdmIdleTicks[3];
+    uint32_t tdmPinCfg[kTdmPinCount], tdmPinOnes[kTdmPinCount], tdmPinSamples;
+    uint32_t tdmPinEdges[kTdmPinCount], tdmPinTicks[kTdmPinCount];
+    uint32_t tdmIdleOnes[kTdmPinCount], tdmIdleEdges[kTdmPinCount];
+    uint32_t tdmApplied;  // lane_mask | (sync_mode << 8) | (data_delay << 16); 0 when closed
     uint64_t pendingAnchor, spfNextRetryMs;
 
     // Control flags (written only via __atomic from sysctls / UserClient).
@@ -139,6 +152,10 @@ AudioState g;
 volatile uint32_t gAudioMode = 0u;
 volatile uint32_t gSysctlRegistered = 0u;
 struct sysctl_oid gDiagOid, gGainOid, gToneOid, gRmaskOid, gForceOid, gReprobeOid, gKeepOid;
+struct sysctl_oid gLaneMaskOid, gSyncModeOid, gDataDelayOid;
+volatile uint32_t gTdmLaneMask = NT01_AR_TDM_DEFAULT_LANE_MASK;
+volatile uint32_t gTdmSyncMode = NT01_AR_TDM_DEFAULT_SYNC_MODE;
+volatile uint32_t gTdmDataDelay = NT01_AR_TDM_DEFAULT_DATA_DELAY;
 
 void setStage(int32_t s) { __atomic_store_n(&nt01_audio_stats[0], s, __ATOMIC_RELEASE); }
 
@@ -389,25 +406,22 @@ int probeAndInitAmps(bool allowConfig) {
 }
 
 void setupTdmPins() {
-    // Window 0x78000..0x80000 of TLMM covers GPIO120..GPIO127 (GPIO121 SCK, 123 WS, 124 DOUT).
-    if (!mapMmio(g.tlmmTdm, NT01_TLMM_BASE + 0x78000ULL, 0x8000ULL)) return;
-    const uint32_t pins[3] = {NT01_TDM_SCK_GPIO, NT01_TDM_WS_GPIO, NT01_TDM_DOUT_GPIO};
-    for (unsigned i = 0u; i < 3u; ++i) {
-        const uint32_t off = (pins[i] - 120u) * 0x1000u;
-        wr32(g.tlmmTdm.va, off, (1u << 2u) | (3u << 6u));  // func 1, 8 mA (DT active), pull disable
+    // Both mapping boundaries are 16 KiB aligned; access only kTdmPins.
+    if (!mapMmio(g.tlmmTdm, NT01_TLMM_BASE + NT01_TDM_TLMM_OFFSET, NT01_TDM_TLMM_SIZE)) return;
+    for (unsigned i = 0u; i < kTdmPinCount; ++i) {
+        const uint32_t off = tdmPinOffset(kTdmPins[i]);
+        wr32(g.tlmmTdm.va, off, kTdmPinMux);
         g.tdmPinCfg[i] = rd32(g.tlmmTdm.va, off) & 0xffffu;
     }
 }
 
-// Burst-sample TLMM GPIO_IN/IO (+4) for SCK/WS/DOUT 256 times: bit0 = actual pad level.
-// ones = number of high samples, edges = 0<->1 transitions, ticks = mach_absolute_time delta
-// of the burst. Mixed ones + edges*2/ticks*tbfreq gives the real pin frequency estimate
-// (SCK should be ~6.144 MHz, WS ~48 kHz); all-zero edges = dead pin.
+// Burst-sample GPIO_IN/IO bit 0 on SCK/WS/DIN/DOUT, separately for each pin.
+// WS frequency is approximately edges * timebaseHz / (2 * ticks).
+// BCLK aliases at this sampling rate: report observed activity, not its frequency.
 void sampleTdmPins() {
     if (!g.tlmmTdm.va) return;
-    const uint32_t pins[3] = {NT01_TDM_SCK_GPIO, NT01_TDM_WS_GPIO, NT01_TDM_DOUT_GPIO};
-    for (unsigned i = 0u; i < 3u; ++i) {
-        const uint32_t off = ((pins[i] - 120u) * 0x1000u) + 4u;
+    for (unsigned i = 0u; i < kTdmPinCount; ++i) {
+        const uint32_t off = tdmPinOffset(kTdmPins[i]) + 4u;
         const uint64_t t0 = mach_absolute_time();
         uint32_t prev = rd32(g.tlmmTdm.va, off) & 1u;
         uint32_t ones = prev, edges = 0u;
@@ -800,7 +814,14 @@ void recordLaneCfg(LaneCfgPhase phase, uint32_t status) {
     __atomic_store_n(&g.tdmLaneCfgDiag, value, __ATOMIC_RELAXED);
 }
 
-bool openSpeakerGraphs() {
+uint32_t requestedTdmConfig() {
+    return __atomic_load_n(&gTdmLaneMask, __ATOMIC_RELAXED) |
+           (__atomic_load_n(&gTdmSyncMode, __ATOMIC_RELAXED) << 8u) |
+           (__atomic_load_n(&gTdmDataDelay, __ATOMIC_RELAXED) << 16u);
+}
+
+bool openSpeakerGraphs(uint32_t tdmConfig) {
+    __atomic_store_n(&g.tdmLaneCfgDiag, 0ull, __ATOMIC_RELAXED);
     enum SetupKind : uint32_t {
         kOpenSpeaker, kCfgSpeakerTail, kOpenPlay, kCfgStream, kCfgShmem, kMap,
         kCfgSpeakerInterface, kCfgSpeakerLane,
@@ -814,8 +835,14 @@ bool openSpeakerGraphs() {
         uint32_t len = 0u;
         switch (kind) {
         case kOpenSpeaker: len = nt01_ar_open_speaker_device(pkt, sizeof(pkt), tok); break;
-        case kCfgSpeakerInterface: len = nt01_ar_config_speaker_interface(pkt, sizeof(pkt), tok); break;
-        case kCfgSpeakerLane: len = nt01_ar_config_speaker_lane(pkt, sizeof(pkt), tok); break;
+        case kCfgSpeakerInterface:
+            len = nt01_ar_config_speaker_interface(pkt, sizeof(pkt), tok,
+                      static_cast<uint16_t>((tdmConfig >> 8u) & 0xffu),
+                      static_cast<uint16_t>(tdmConfig >> 16u));
+            break;
+        case kCfgSpeakerLane:
+            len = nt01_ar_config_speaker_lane(pkt, sizeof(pkt), tok, static_cast<uint16_t>(tdmConfig & 0xffu));
+            break;
         case kCfgSpeakerTail: len = nt01_ar_config_speaker_device(pkt, sizeof(pkt), tok); break;
         case kOpenPlay: len = nt01_ar_open_playback_stream(pkt, sizeof(pkt), tok); break;
         case kCfgStream: len = nt01_ar_config_playback_stream(pkt, sizeof(pkt), tok); break;
@@ -847,6 +874,7 @@ bool openSpeakerGraphs() {
         }
         if (kind == kMap) g.handle = ans.handle;
     }
+    __atomic_store_n(&g.tdmApplied, tdmConfig, __ATOMIC_RELAXED);
     g.graphsOpen = 1u;
     g.lastCmdFailStep = 0u;
     __atomic_or_fetch(&g.cb->state, Nt01AudioStateGraphOpen, __ATOMIC_RELAXED);
@@ -867,6 +895,7 @@ void closeSpeakerGraphs() {
     }
     g.handle = 0u;
     g.graphsOpen = 0u;
+    __atomic_store_n(&g.tdmApplied, 0u, __ATOMIC_RELAXED);
     __atomic_and_fetch(&g.cb->state, ~(Nt01AudioStateGraphOpen | Nt01AudioStateGraphRun | Nt01AudioStateOutputRun), __ATOMIC_RELAXED);
 }
 
@@ -994,7 +1023,7 @@ void startPlayback() {
         return;
     }
     g.graphsRunning = 1u;
-    IOSleep(5);  // allow LPASS Secondary TDM BCLK/WS to stabilize before amp PLL
+    IOSleep(5);  // allow LPASS Primary TDM BCLK/WS to stabilize before amp PLL
     powerUpFoundAmps();
 
     memset(g.outRing, 0, kRingFrames * NT01_AUDIO_OUT_CHANNELS * sizeof(int16_t));
@@ -1023,7 +1052,7 @@ void startPlayback() {
     g.lastDonePeriods = g.donePeriods;
     __atomic_fetch_add(&g.cb->starts, 1u, __ATOMIC_RELAXED);
     __atomic_or_fetch(&g.cb->state, (Nt01AudioStateGraphRun | Nt01AudioStateOutputRun), __ATOMIC_RELAXED);
-    setStage(8);  // graphs running + amps powered
+    setStage(8);  // graphs running; pwr and pll show per-amp readiness
 }
 
 void stopPlayback(bool closeAfter) {
@@ -1114,14 +1143,19 @@ void pumpSpeaker() {
 }
 
 void refreshAmpStatus() {
+    uint32_t pllBits = 0u;
     for (unsigned i = 0u; i < NT01_AW882XX_COUNT; ++i) {
         if (!(g.activeMask & (1u << i))) continue;
+        const uint8_t addr = nt01_aw882xx_addrs[i];
         uint16_t st = 0u, in = 0u;
-        if (nt01_aw882xx_read_status(&kAwIo, nt01_aw882xx_addrs[i], &st, &in) == 0) {
+        if (nt01_aw882xx_read_status(&kAwIo, addr, &st, nullptr) == 0) {
             g.sysst[i] = st;
-            g.sysint[i] = in;
+            if (nt01_aw_pll_locked(g.chipIds[i], st)) pllBits |= (1u << i);
         }
+        if (nt01_aw882xx_read_status(&kAwIo, addr, nullptr, &in) == 0) g.sysint[i] = in;
     }
+    g.pllMaskBits = pllBits;
+    nt01_audio_m1[4] = static_cast<int32_t>(pllBits);
 }
 
 void stepAudioStateMachine(uint32_t mode) {
@@ -1189,9 +1223,22 @@ void stepAudioStateMachine(uint32_t mode) {
         }
         return;
     }
+    if (!g.tlmmTdm.va) {
+        setupTdmPins();
+        if (!g.tlmmTdm.va) {
+            setStage(-14);
+            return;
+        }
+    }
+    const uint32_t tdmConfig = requestedTdmConfig();
+    if (g.graphsOpen && tdmConfig != __atomic_load_n(&g.tdmApplied, __ATOMIC_RELAXED)) {
+        // Serialize with playback on this worker: mute, stop, close, then reopen.
+        stopPlayback(true);
+        g.lastRetryMs = 0ull;
+    }
     if (!g.graphsOpen) {
         if (now < g.lastRetryMs) return;
-        if (openSpeakerGraphs()) {
+        if (openSpeakerGraphs(tdmConfig)) {
             g.graphFailCount = 0u;
             g.lastRetryMs = 0ull;
             setStage(6);  // graphs open, idle
@@ -1269,10 +1316,9 @@ void audioWorker(void *, wait_result_t) {
         setupTdmPins();
         // Idle baseline snapshot (no graph running yet) to compare against tone-time samples.
         sampleTdmPins();
-        for (unsigned i = 0u; i < 3u; ++i) {
+        for (unsigned i = 0u; i < kTdmPinCount; ++i) {
             g.tdmIdleOnes[i] = g.tdmPinOnes[i];
             g.tdmIdleEdges[i] = g.tdmPinEdges[i];
-            g.tdmIdleTicks[i] = g.tdmPinTicks[i];
         }
         (void)setupSmmu();
         if (!g.smmuOk) setStage(-12);
@@ -1333,6 +1379,7 @@ bool allocSharedBuffers() {
 
 int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     const uint64_t laneCfg = __atomic_load_n(&g.tdmLaneCfgDiag, __ATOMIC_RELAXED);
+    const uint32_t tdmApplied = __atomic_load_n(&g.tdmApplied, __ATOMIC_RELAXED);
     char buf[1024];
     snprintf(buf, sizeof(buf),
              "md=%u st=%d i2c=%u cfg=%08x fnd=%x cm=%x am=%x pll=%x "
@@ -1341,8 +1388,9 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              "go=%u gr=%u h=%x step=%u gSt=%x serr=%x sm=%x snt=%u "
              "dn=%u fl=%u we=%u os=%u rs=%u tls=%u pk=%u ie=%u "
              "ierr=%x urx=%u tn=%u rm=%u gn=%u cbW=%llu cbR=%llu "
-             "pcfg=%04x/%04x/%04x pone=%u/%u/%u pns=%u "
-             "pedge=%u/%u/%u ptk=%u/%u/%u iedge=%u/%u/%u ione=%u/%u/%u lc=%u/%08x",
+             "pcfg=%04x/%04x/%04x/%04x pone=%u/%u/%u/%u pns=%u "
+             "pedge=%u/%u/%u/%u ptk=%u/%u/%u/%u iedge=%u/%u/%u/%u ione=%u/%u/%u/%u "
+             "lc=%u/%08x pins=%u/%u/%u/%u tdm=%u/%u/%u",
              (unsigned)__atomic_load_n(&gAudioMode, __ATOMIC_RELAXED),
              (int)__atomic_load_n(&nt01_audio_stats[0], __ATOMIC_RELAXED),
              (unsigned)g.i2cReady,
@@ -1390,20 +1438,24 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              (unsigned)__atomic_load_n(&g.gainPct, __ATOMIC_RELAXED),
              (unsigned long long)(g.cb ? __atomic_load_n(&g.cb->out_written, __ATOMIC_RELAXED) : 0ull),
              (unsigned long long)(g.cb ? __atomic_load_n(&g.cb->out_read_frame, __ATOMIC_RELAXED) : 0ull),
-             (unsigned)g.tdmPinCfg[0], (unsigned)g.tdmPinCfg[1], (unsigned)g.tdmPinCfg[2],
-             (unsigned)g.tdmPinOnes[0], (unsigned)g.tdmPinOnes[1], (unsigned)g.tdmPinOnes[2],
+             (unsigned)g.tdmPinCfg[0], (unsigned)g.tdmPinCfg[1], (unsigned)g.tdmPinCfg[2], (unsigned)g.tdmPinCfg[3],
+             (unsigned)g.tdmPinOnes[0], (unsigned)g.tdmPinOnes[1], (unsigned)g.tdmPinOnes[2], (unsigned)g.tdmPinOnes[3],
              (unsigned)g.tdmPinSamples,
-             (unsigned)g.tdmPinEdges[0], (unsigned)g.tdmPinEdges[1], (unsigned)g.tdmPinEdges[2],
-             (unsigned)g.tdmPinTicks[0], (unsigned)g.tdmPinTicks[1], (unsigned)g.tdmPinTicks[2],
-             (unsigned)g.tdmIdleEdges[0], (unsigned)g.tdmIdleEdges[1], (unsigned)g.tdmIdleEdges[2],
-             (unsigned)g.tdmIdleOnes[0], (unsigned)g.tdmIdleOnes[1], (unsigned)g.tdmIdleOnes[2],
-             (unsigned)(laneCfg >> 32u), (unsigned)(uint32_t)laneCfg);
+             (unsigned)g.tdmPinEdges[0], (unsigned)g.tdmPinEdges[1], (unsigned)g.tdmPinEdges[2], (unsigned)g.tdmPinEdges[3],
+             (unsigned)g.tdmPinTicks[0], (unsigned)g.tdmPinTicks[1], (unsigned)g.tdmPinTicks[2], (unsigned)g.tdmPinTicks[3],
+             (unsigned)g.tdmIdleEdges[0], (unsigned)g.tdmIdleEdges[1], (unsigned)g.tdmIdleEdges[2], (unsigned)g.tdmIdleEdges[3],
+             (unsigned)g.tdmIdleOnes[0], (unsigned)g.tdmIdleOnes[1], (unsigned)g.tdmIdleOnes[2], (unsigned)g.tdmIdleOnes[3],
+             (unsigned)(laneCfg >> 32u), (unsigned)(uint32_t)laneCfg,
+             (unsigned)kTdmPins[0], (unsigned)kTdmPins[1], (unsigned)kTdmPins[2], (unsigned)kTdmPins[3],
+             (unsigned)(tdmApplied & 0xffu), (unsigned)((tdmApplied >> 8u) & 0xffu),
+             (unsigned)(tdmApplied >> 16u));
     (void)oid;
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
 typedef struct { volatile uint32_t *field; uint32_t lo, hi; } AudioIntCtlRange;
 AudioIntCtlRange gGainRange, gToneRange, gRmaskRange, gForceRange, gKeepRange;
+AudioIntCtlRange gLaneMaskRange, gSyncModeRange, gDataDelayRange;
 
 int audioBoundedIntSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req) {
     AudioIntCtlRange *r = static_cast<AudioIntCtlRange *>(arg1);
@@ -1413,7 +1465,8 @@ int audioBoundedIntSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl
     if (err || !req->newptr) return err;
     if (val < static_cast<int>(r->lo) || val > static_cast<int>(r->hi)) return EINVAL;
     __atomic_store_n(r->field, static_cast<uint32_t>(val), __ATOMIC_RELAXED);
-    if (r->field == &g.gainPct || r->field == &g.toneSel) wakeWorker();
+    if (r->field == &g.gainPct || r->field == &g.toneSel || r->field == &gTdmLaneMask ||
+        r->field == &gTdmSyncMode || r->field == &gTdmDataDelay) wakeWorker();
     return 0;
 }
 
@@ -1442,24 +1495,27 @@ void registerAudioSysctls() {
     gDiagOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDiagOid);
 
-    struct OidSpec { struct sysctl_oid *oid; const char *name; AudioIntCtlRange *range; volatile uint32_t *field; uint32_t lo, hi; int (*fn)(struct sysctl_oid *, void *, int, struct sysctl_req *); } specs[5] = {
+    struct OidSpec { struct sysctl_oid *oid; const char *name; AudioIntCtlRange *range; volatile uint32_t *field; uint32_t lo, hi; int (*fn)(struct sysctl_oid *, void *, int, struct sysctl_req *); } specs[] = {
         {&gGainOid,   "nt01_audio_gain",  &gGainRange,   &g.gainPct,       0u, 100u, audioBoundedIntSysctl},
         {&gToneOid,   "nt01_audio_tone",  &gToneRange,   &g.toneSel,       0u, 5u,   audioBoundedIntSysctl},
         {&gRmaskOid,  "nt01_audio_rmask", &gRmaskRange,  &g.slotRightMask, 0u, 15u,  audioBoundedIntSysctl},
         {&gForceOid,  "nt01_audio_force", &gForceRange,  &g.forceInit,     0u, 1u,   audioBoundedIntSysctl},
         {&gKeepOid,   "nt01_audio_keepalive", &gKeepRange, &g.keepAlive,   0u, 1u,   audioBoundedIntSysctl},
+        {&gLaneMaskOid, "nt01_audio_tdm_lane_mask", &gLaneMaskRange, &gTdmLaneMask, 1u, 2u, audioBoundedIntSysctl},
+        {&gSyncModeOid, "nt01_audio_tdm_sync_mode", &gSyncModeRange, &gTdmSyncMode, 0u, 1u, audioBoundedIntSysctl},
+        {&gDataDelayOid, "nt01_audio_tdm_data_delay", &gDataDelayRange, &gTdmDataDelay, 0u, 1u, audioBoundedIntSysctl},
     };
-    for (unsigned i = 0u; i < 5u; ++i) {
-        AudioIntCtlRange *r = specs[i].range;
-        r->field = specs[i].field;
-        r->lo = specs[i].lo;
-        r->hi = specs[i].hi;
-        struct sysctl_oid *o = specs[i].oid;
+    for (const OidSpec &spec : specs) {
+        AudioIntCtlRange *r = spec.range;
+        r->field = spec.field;
+        r->lo = spec.lo;
+        r->hi = spec.hi;
+        struct sysctl_oid *o = spec.oid;
         o->oid_parent = &sysctl__kern_children;
         o->oid_number = OID_AUTO;
         o->oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-        o->oid_name = specs[i].name;
-        o->oid_handler = specs[i].fn;
+        o->oid_name = spec.name;
+        o->oid_handler = spec.fn;
         o->oid_arg1 = static_cast<void *>(r);
         o->oid_fmt = "I";
         o->oid_descr = "NT01 audio runtime control";

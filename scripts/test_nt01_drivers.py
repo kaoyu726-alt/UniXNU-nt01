@@ -400,6 +400,33 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertEqual(defs['NT01_AW_RX_PORT_ID'], 0x1006)
         self.assertEqual(defs['NT01_AW_TX_PORT_ID'], 0x1007)
 
+    def test_nt01_primary_tdm_pins_worker_and_controls(self) -> None:
+        hw = parse_defines(PKG / 'Nt01Hardware.h')
+        roles = ('SCK', 'WS', 'DIN', 'DOUT')
+        gpios = [hw[f'NT01_TDM_{role}_GPIO'] for role in roles]
+        self.assertEqual(gpios, [126, 129, 127, 128])
+        base, size = hw['NT01_TDM_TLMM_OFFSET'], hw['NT01_TDM_TLMM_SIZE']
+        self.assertEqual((base % 0x4000, size % 0x4000), (0, 0))
+        self.assertEqual([pin * 0x1000 - base for pin in gpios], [0x2000, 0x5000, 0x3000, 0x4000])
+        self.assertTrue(all(base <= pin * 0x1000 and pin * 0x1000 + 8 <= base + size for pin in gpios))
+
+        probe = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        members = probe.split('kTdmPins[] = {', 1)[1].split('}', 1)[0]
+        self.assertEqual([pin.strip() for pin in members.split(',')], [f'NT01_TDM_{role}_GPIO' for role in roles])
+        for body in ('void setupTdmPins()', 'void sampleTdmPins()'):
+            fn = probe.split(body, 1)[1].split('\n}', 1)[0]
+            self.assertIn('i < kTdmPinCount', fn)
+            self.assertIn('tdmPinOffset(kTdmPins[i])', fn)
+        for ctl in ('lane_mask', 'sync_mode', 'data_delay'):
+            self.assertIn(f'"nt01_audio_tdm_{ctl}"', probe)
+        state = probe.split('void stepAudioStateMachine', 1)[1].split('void audioWorker', 1)[0]
+        reconfigure = state.split('const uint32_t tdmConfig = requestedTdmConfig();', 1)[1]
+        self.assertLess(reconfigure.index('stopPlayback(true)'), reconfigure.index('openSpeakerGraphs(tdmConfig)'))
+        self.assertIn('lc=%u/%08x pins=%u/%u/%u/%u tdm=%u/%u/%u', probe)
+        refresh = probe.split('void refreshAmpStatus()', 1)[1].split('\n}', 1)[0]
+        self.assertIn('nt01_aw_pll_locked(g.chipIds[i], st)', refresh)
+        self.assertIn('g.pllMaskBits = pllBits;', refresh)
+
     def test_nt01_m1_audio_and_edl_sources_and_abi(self) -> None:
         import ctypes
         hw = parse_defines(PKG / 'Nt01Hardware.h')
@@ -409,9 +436,6 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertEqual(hw['NT01_I2C0_SCL_GPIO'], 71)
         self.assertEqual(hw['NT01_GCC_I2CHUB_SE3_CBCR'], 0x17058)
         self.assertEqual(hw['NT01_GCC_I2CHUB_SE3_RCG'], 0x1705c)
-        self.assertEqual(hw['NT01_TDM_SCK_GPIO'], 121)
-        self.assertEqual(hw['NT01_TDM_WS_GPIO'], 123)
-        self.assertEqual(hw['NT01_TDM_DOUT_GPIO'], 124)
 
         br_core = (PKG / 'Nt01BootResetCore.h').read_text(encoding='utf-8')
         self.assertIn('nt01_br_set_reason', br_core)

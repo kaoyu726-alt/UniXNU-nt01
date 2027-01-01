@@ -97,11 +97,13 @@ int nt01_aw882xx_is_known_id(uint16_t id);
 int nt01_aw882xx_re_valid(uint32_t re_mohm);
 uint16_t nt01_aw_pll_mask(uint16_t chip_id);
 uint16_t nt01_aw_st_mask(uint16_t chip_id);
+int nt01_aw_pll_locked(uint16_t chip_id, uint16_t sysst);
 const Nt01AwAmpProfile *nt01_aw_amp_profile(unsigned amp_idx, unsigned scene);
 
 /* Writes soft-reset + 57-pair NT01 factory ACF profile in muted/powered-down state. */
 int nt01_aw882xx_init_amp(const Nt01AwIo *io, unsigned amp_idx, uint16_t chip_id, unsigned scene);
-/* Requires running Secondary TDM BCLK/WS. Returns 0 on I2C success; reports PLL lock separately. */
+/* Requires running TDM BCLK/WS. On unconfirmed PLL lock, keep both mutes set. */
+#define NT01_AW_ERR_PLL_UNLOCKED    (-6)
 int nt01_aw882xx_power_up_amp(const Nt01AwIo *io, unsigned amp_idx, uint16_t chip_id,
                               uint16_t *sysst_out, int *pll_ok_out);
 int nt01_aw882xx_power_down_amp(const Nt01AwIo *io, unsigned amp_idx);

@@ -37,10 +37,8 @@
 #define NT01_OUT_PORT               1u
 #define NT01_IN_PORT                2u
 #define NT01_LPAIF_MAIN             0u
-#define NT01_TDM_SECONDARY          1u
+#define NT01_TDM_PRIMARY            0u
 #define NT01_TDM_SYNC_SRC_INTERNAL  1u
-#define NT01_TDM_LONG_SYNC_MODE     1u
-#define NT01_TDM_LANE_MASK          2u
 #define NT01_TDM_CLK_FREQ           6144000u
 #define NT01_INTERLEAVED            1u
 #define NT01_DEINTERLEAVED_UNPACKED 3u
@@ -194,7 +192,9 @@ uint32_t nt01_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t 
     return graph_open(out, capacity, token, &sg, &c, m, 3u, l, 3u);
 }
 
-uint32_t nt01_ar_config_speaker_interface(uint8_t *out, uint32_t capacity, uint32_t token) {
+uint32_t nt01_ar_config_speaker_interface(uint8_t *out, uint32_t capacity, uint32_t token,
+                                          uint16_t sync_mode, uint16_t data_delay) {
+    if (sync_mode > 1u || data_delay > 1u) return 0u;
     Nt01W w;
     begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
@@ -203,35 +203,35 @@ uint32_t nt01_ar_config_speaker_interface(uint8_t *out, uint32_t capacity, uint3
      *   +0 u32 lpaif_type, +4 u32 intf_idx, +8 u16 sync_src, +10 u16 ctrl_data_out_enable,
      *   +12 u32 slot_mask, +16 u16 nslots_per_frame, +18 u16 slot_width,
      *   +20 u16 sync_mode, +22 u16 invert_sync, +24 u16 ctrl_sync_data_delay, +26 u16 reserved.
-     * Values match the proven SM8650 4x32 LPAIF secondary TDM reference (Piano):
-     * sync_mode = TDM_LONG_SYNC_MODE (1), data delay = 1 BCLK, internal sync,
-     * ctrl_data_out_enable = 1. Lane configuration is sent separately. */
+     * NT01 stock DTBO[16] selects Primary TDM. Default short-sync/MSB alignment
+     * follows the matching caihong ACF; frame timing can be changed at graph reopen. */
     uint32_t at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_INTF);
     put32(&w, NT01_LPAIF_MAIN);         /* lpaif_type = LPAIF (0) */
-    put32(&w, NT01_TDM_SECONDARY);      /* intf_idx = TDM_SECONDARY (1) */
+    put32(&w, NT01_TDM_PRIMARY);       /* intf_idx = TDM_PRIMARY (0) */
     put16(&w, NT01_TDM_SYNC_SRC_INTERNAL); /* sync_src = internal (1, master BCLK/WS) */
     put16(&w, 1u);                      /* ctrl_data_out_enable = enable (1) */
     put32(&w, NT01_AR_TDM_SLOT_MASK);   /* slot_mask = 0x0f */
     put16(&w, NT01_AR_TDM_SLOTS);       /* nslots_per_frame = 4 */
     put16(&w, NT01_AR_TDM_BITS);        /* slot_width = 32 */
-    put16(&w, NT01_TDM_LONG_SYNC_MODE); /* sync_mode = 1 */
+    put16(&w, sync_mode);              /* short (0) or long (1) sync */
     put16(&w, 0u);                      /* ctrl_invert_sync_pulse = 0 */
-    put16(&w, 1u);                      /* ctrl_sync_data_delay = 1 BCLK */
+    put16(&w, data_delay);             /* delay in BCLK cycles */
     put16(&w, 0u);                      /* reserved = 0 */
     param_end(&w, at);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
 
-uint32_t nt01_ar_config_speaker_lane(uint8_t *out, uint32_t capacity, uint32_t token) {
+uint32_t nt01_ar_config_speaker_lane(uint8_t *out, uint32_t capacity, uint32_t token,
+                                     uint16_t lane_mask) {
+    if (lane_mask != 1u && lane_mask != 2u) return 0u;
     Nt01W w;
     begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    /* Isolate the lane parameter so the SET_CFG reply refers only to this parameter.
-     * Keep mask=2 for comparison with 352d60a1. DT pinmux i2s1_data1 on GPIO124
-     * does not prove the DSP's lane routing; both mask 1 and mask 2 were silent. */
+    /* Keep a separate SET_CFG for the lane-specific lc= receipt. Stock DOUT
+     * is i2s0_data1; start with mask 2 but allow mask 1 without reflashing. */
     const uint32_t at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_LANE);
-    put16(&w, NT01_TDM_LANE_MASK);
+    put16(&w, lane_mask);
     put16(&w, 0u);
     param_end(&w, at);
     cmd_payload_end(&w, cmd);

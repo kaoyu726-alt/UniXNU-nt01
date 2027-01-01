@@ -166,9 +166,12 @@
 #define NT01_GCC_I2CHUB_SE3_CBCR     0x17058u
 #define NT01_GCC_I2CHUB_SE3_RCG      0x1705cu       // CMD_RCGR; CFG_RCGR at +4 (19.2 MHz BI_TCXO)
 // Speaker Secondary TDM (LPAIF_MAIN=0, TDM_SECONDARY=1): 4 slots x 32-bit @ 48 kHz
-#define NT01_TDM_SCK_GPIO            121u           // i2s1_sck (TLMM func 1)
-#define NT01_TDM_WS_GPIO             123u           // i2s1_ws  (TLMM func 1)
-#define NT01_TDM_DOUT_GPIO           124u           // i2s1_data1 (TLMM func 1; GPIO122 is DIN and unused)
+#define NT01_TDM_SCK_GPIO            126u           // i2s0_sck (TLMM func 1)
+#define NT01_TDM_WS_GPIO             129u           // i2s0_ws (TLMM func 1)
+#define NT01_TDM_DIN_GPIO            127u           // i2s0_data0 (TLMM func 1)
+#define NT01_TDM_DOUT_GPIO           128u           // i2s0_data1 (TLMM func 1)
+#define NT01_TDM_TLMM_OFFSET        0x7c000u       // 16 KiB aligned (GPIO124)
+#define NT01_TDM_TLMM_SIZE          0x8000u        // through GPIO131; only access the four pins above
 #define NT01_AW882XX_COUNT           4u
 #define NT01_AW882XX_ADDR0           0x34u
 #define NT01_AW882XX_ADDR1           0x35u

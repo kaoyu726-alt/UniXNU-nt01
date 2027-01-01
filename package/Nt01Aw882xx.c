@@ -145,6 +145,13 @@ uint16_t nt01_aw_st_mask(uint16_t chip_id)
     return (uint16_t)(NT01_AW882XX_SYSST_PLLS | NT01_AW882XX_SYSST_CLKS | NT01_AW882XX_SYSST_SWS);
 }
 
+int nt01_aw_pll_locked(uint16_t chip_id, uint16_t sysst)
+{
+    const uint16_t mask = nt01_aw_pll_mask(chip_id);
+    /* 0x2113: SYSST bit 5 (NOCLKS) overrides the positive lock bits. */
+    return (sysst & mask) == mask && !(chip_id == NT01_AW88394_ID && (sysst & 0x0020u));
+}
+
 const Nt01AwAmpProfile *nt01_aw_amp_profile(unsigned amp_idx, unsigned scene)
 {
     if (amp_idx >= NT01_AW882XX_COUNT) return 0;
@@ -207,15 +214,18 @@ int nt01_aw882xx_power_up_amp(const Nt01AwIo *io, unsigned amp_idx, uint16_t chi
     if (io->write16(io->ctx, addr, NT01_AW882XX_REG_SYSCTRL, ctrl) != 0) return -3;
     io->sleep_ms(io->ctx, 2);
 
-    const uint16_t pllMask = nt01_aw_pll_mask(chip_id);
     int pllOk = 0;
     for (unsigned i = 0; i < 15u; ++i) {
         if (io->read16(io->ctx, addr, NT01_AW882XX_REG_SYSST, &tmp) == 0) {
             st = tmp;
-            if ((st & pllMask) == pllMask) { pllOk = 1; break; }
+            if (nt01_aw_pll_locked(chip_id, st)) { pllOk = 1; break; }
         }
         io->sleep_ms(io->ctx, 2);
     }
+
+    if (sysst_out) *sysst_out = st;
+    if (pll_ok_out) *pll_ok_out = 0;
+    if (!pllOk) return NT01_AW_ERR_PLL_UNLOCKED; /* AMPPD + both mutes still set */
 
     ctrl = (uint16_t)(ctrl & ~NT01_AW882XX_SYSCTRL_AMPPD);
     if (io->write16(io->ctx, addr, NT01_AW882XX_REG_SYSCTRL, ctrl) != 0) return -4;
@@ -223,16 +233,22 @@ int nt01_aw882xx_power_up_amp(const Nt01AwIo *io, unsigned amp_idx, uint16_t chi
 
     const uint16_t stMask = nt01_aw_st_mask(chip_id);
     for (unsigned i = 0; i < 10u; ++i) {
-        if (io->read16(io->ctx, addr, NT01_AW882XX_REG_SYSST, &tmp) == 0) {
-            st = tmp;
-            if ((st & stMask) == stMask) break;
-        }
+        const int rc = io->read16(io->ctx, addr, NT01_AW882XX_REG_SYSST, &tmp);
+        pllOk = rc == 0 && nt01_aw_pll_locked(chip_id, tmp);
+        if (rc == 0) st = tmp;
+        if (pllOk && (st & stMask) == stMask) break;
         io->sleep_ms(io->ctx, 2);
     }
 
-    if (io->write16(io->ctx, addr, NT01_AW882XX_REG_SYSCTRL, base) != 0) return -5;
     if (sysst_out) *sysst_out = st;
     if (pll_ok_out) *pll_ok_out = pllOk;
+    if (!pllOk) {
+        /* Clocks were lost (or became unreadable) during power-up. Never unmute. */
+        (void)io->write16(io->ctx, addr, NT01_AW882XX_REG_SYSCTRL,
+                          (uint16_t)(ctrl | NT01_AW882XX_SYSCTRL_AMPPD));
+        return NT01_AW_ERR_PLL_UNLOCKED;
+    }
+    if (io->write16(io->ctx, addr, NT01_AW882XX_REG_SYSCTRL, base) != 0) return -5;
     return 0;
 }
 
