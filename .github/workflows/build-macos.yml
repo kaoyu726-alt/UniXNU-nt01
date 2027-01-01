@@ -41,6 +41,10 @@ on:
         description: "Upload built images (manual opt-in on public or private repositories; public run artifacts are publicly accessible)"
         type: boolean
         default: false
+      sealed_boot_recipient:
+        description: "Optional age X25519 public key: upload only an encrypted boot image (full mode, no raw images or Data init)"
+        type: string
+        default: ""
       unique_chip_id:
         description: "Optional 8-hex-digit platform seed override (else secret UNIXNU_UNIQUE_CHIP_ID or 00000001)"
         type: string
@@ -134,6 +138,25 @@ jobs:
         with:
           path: device
           submodules: recursive
+
+      - name: Validate sealed boot request
+        if: ${{ inputs.sealed_boot_recipient != '' }}
+        env:
+          AGE_RECIPIENT: ${{ inputs.sealed_boot_recipient }}
+          BUILD_MODE: ${{ inputs.mode }}
+          INIT_DATA: ${{ inputs.init_data }}
+          UPLOAD_RAW: ${{ inputs.upload_images }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_MODE" != full || "$INIT_DATA" != false || "$UPLOAD_RAW" != false ]]; then
+            echo "::error::Sealed boot requires mode=full, init_data=false and upload_images=false"
+            exit 1
+          fi
+          if [[ ! "$AGE_RECIPIENT" =~ ^age1[023456789acdefghjklmnpqrstuvwxyz]{58}$ ]]; then
+            echo "::error::Provide a single age X25519 public recipient"
+            exit 1
+          fi
 
       - name: Resolve companion pins
         id: pins
@@ -429,8 +452,57 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      - name: Seal boot image for local retrieval
+        if: ${{ inputs.sealed_boot_recipient != '' }}
+        env:
+          AGE_RECIPIENT: ${{ inputs.sealed_boot_recipient }}
+          WORK_DIR: ${{ steps.cfg.outputs.work }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          BOOT="$WORK_DIR/boot/boot-avb-96m.img"
+          [[ -f "$BOOT" ]] && [[ "$(stat -f %z "$BOOT")" = 100663296 ]]
+          TOOLS=$(mktemp -d "$RUNNER_TEMP/nt01-age.XXXXXXXX")
+          printf '%s\n' 'pyrage==1.4.0 --hash=sha256:bcf4177aea91a9f48951db8001c1385baafbae62cc15d691ef43efebaab6b8db' > "$TOOLS/requirements.txt"
+          python3 -m venv "$TOOLS/env"
+          "$TOOLS/env/bin/python" -m pip install --disable-pip-version-check --require-hashes \
+            --no-deps --only-binary=:all: -r "$TOOLS/requirements.txt"
+          SEALED="$RUNNER_TEMP/nt01-sealed-boot"
+          mkdir "$SEALED"
+          "$TOOLS/env/bin/python" - "$BOOT" "$SEALED" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          from pyrage import encrypt, x25519
+          path, out = map(pathlib.Path, sys.argv[1:])
+          body = path.read_bytes()
+          if len(body) != 100663296:
+              raise SystemExit("Unexpected boot image size")
+          recipient = x25519.Recipient.from_str(os.environ["AGE_RECIPIENT"])
+          sealed = encrypt(body, [recipient])
+          (out / "boot-avb-96m.img.age").write_bytes(sealed)
+          (out / "boot-manifest.json").write_text(json.dumps({
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "name": path.name,
+              "bytes": len(body),
+              "sha256": hashlib.sha256(body).hexdigest(),
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload sealed boot only
+        if: ${{ inputs.sealed_boot_recipient != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nt01-full-${{ inputs.page_size }}-sealed-boot
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/nt01-sealed-boot/boot-avb-96m.img.age
+            ${{ runner.temp }}/nt01-sealed-boot/boot-manifest.json
+
       - name: Upload built images (manual opt-in)
-        if: inputs.upload_images == true
+        if: inputs.upload_images == true && inputs.sealed_boot_recipient == ''
         uses: actions/upload-artifact@v4
         with:
           name: nt01-${{ inputs.mode }}-${{ inputs.page_size }}-images
