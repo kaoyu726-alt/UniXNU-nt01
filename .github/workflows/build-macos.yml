@@ -111,7 +111,7 @@ jobs:
           python3 -m unittest device/scripts/test_check_memory_map.py device/scripts/test_nt01_drivers.py -v
           cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -I device/package device/scripts/test_nt01_audio_c.c device/package/Nt01Aw882xx.c device/package/Nt01AudioReach.c device/package/Nt01GeniI2c.c -o /tmp/test_nt01_audio_c
           /tmp/test_nt01_audio_c
-          cc -std=c11 -Wall -Wextra -Werror -I device/package device/scripts/test_nt01_mic_probe_c.c device/package/Nt01MicProbe.c -o /tmp/test_nt01_mic_probe_c
+          cc -std=c11 -Wall -Wextra -Werror -I device/package device/scripts/test_nt01_mic_probe_c.c device/package/Nt01MicProbe.c device/package/Nt01LpassPrm.c -o /tmp/test_nt01_mic_probe_c
           /tmp/test_nt01_mic_probe_c
           python3 UniXNU/scripts/porting-record.py check --device device
           dtc -I dts -O dtb -i UniXNU-sm8550-common/dts -o /tmp/nt01.dtb device/dts/nt01.dts

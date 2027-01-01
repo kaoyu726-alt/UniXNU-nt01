@@ -12,6 +12,7 @@ extern "C" {
 enum {
     NT01_MIC_RAIL_COUNT = 3,
     NT01_MIC_LPI_PIN_COUNT = 4,
+    NT01_MIC_SWR_HW_VERSION = 0x0000,
     NT01_MIC_SWR_STATUS = 0x1090,
     NT01_MIC_SWR_ID1_BASE = 0x530,
     NT01_MIC_SWR_ID2_BASE = 0x534,
@@ -73,6 +74,7 @@ typedef enum {
     Nt01MicProbeNotFound = -6,
     Nt01MicProbeAmbiguous = -7,
     Nt01MicProbeReleaseFailed = -8,
+    Nt01MicProbeWrongMasterVersion = -9,
 } Nt01MicProbeResult;
 
 typedef struct {
@@ -81,6 +83,15 @@ typedef struct {
     int (*release)(void *ctx, Nt01MicProbeStep step); /* 0: restored, nonzero: retry needed */
     int (*read32)(void *ctx, uint32_t offset, uint32_t *value); /* 0: read from VA SWR master */
 } Nt01MicProbeOps;
+
+/* Snapshot can be kept as evidence after the session closes; its device
+ * number cannot be used for further bus I/O without a new qualification. */
+typedef struct {
+    uint32_t hw_version;
+    uint32_t initial_slave_status;
+    uint32_t last_slave_status;
+    uint8_t device_num;
+} Nt01MicSwrSnapshot;
 
 /* Zero-init before first use. Caller serializes open/close and other codec users.
  * The backend must arbitrate shared rails/clocks and save prior state before writes:
@@ -91,19 +102,24 @@ typedef struct {
     Nt01MicProbeOps ops;
     Nt01MicProbeResult start_error;
     Nt01MicProbeStep failed_step;  /* StepCount if no failure or enumeration failed. */
+    Nt01MicSwrSnapshot snapshot;
     uint8_t held_steps;
     uint8_t device_num;  /* Nonzero only after a successful open until close starts. */
 } Nt01MicProbe;
 
-/* Read-only scan of an already powered, known VA master. No sleep or implicit
- * retry. Device number is cleared on all failures and is only a snapshot. */
-Nt01MicProbeResult nt01_mic_probe_find_tx(const Nt01MicProbeOps *ops, uint8_t *device_num);
+/* Read-only scan of the mapped, powered VA master while all lease dependencies
+ * are held. Verify the v2 register map before reading status or enumerator slots.
+ * No sleep or implicit retry; snapshot device_num is zero on failure. */
+Nt01MicProbeResult nt01_mic_probe_read_tx(const Nt01MicProbeOps *ops, Nt01MicSwrSnapshot *snapshot);
 
 /* Open the qualification session without enabling any mic bias, ADC or DMA.
  * Failure usually unwinds the prefix. ReleaseFailed retains the blocked step and
  * its dependencies, with start_error holding the original failure. Retry close. */
 Nt01MicProbeResult nt01_mic_probe_open(Nt01MicProbe *probe, const Nt01MicProbeOps *ops);
 Nt01MicProbeResult nt01_mic_probe_close(Nt01MicProbe *probe);
+/* Qualify and release without retaining an active device. Success means the
+ * snapshot matched and the backend confirmed release of every acquired step. */
+Nt01MicProbeResult nt01_mic_probe_run_once(Nt01MicProbe *probe, const Nt01MicProbeOps *ops);
 
 #ifdef __cplusplus
 }
