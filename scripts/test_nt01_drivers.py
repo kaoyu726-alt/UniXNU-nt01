@@ -774,6 +774,22 @@ class TestNt01Drivers(unittest.TestCase):
         for tok in ('kern.nt01_adsp_diag', 'kern.nt01_battery_diag', 'kern.nt01_wifi_diag'):
             self.assertIn(tok, rt)
 
+    def test_swr_census_is_opt_in_and_read_only(self):
+        audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        read = audio[audio.index('int surveyRead32('):audio.index('void runSwrSurvey(')]
+        self.assertIn('kIOMapReadOnly', read)
+        self.assertIn('nt01_swr_passive_allows(window, offset)', read)
+        self.assertIn('gPrm.lease.held == Nt01PrmVoteCount', read)
+        self.assertIn('nt01_adsp_channel_epoch(g.chan) == s.epoch', read)
+        self.assertNotIn('wr32(', read)
+        step = audio[audio.index('void stepPrmDiagnostic('):audio.index('uint32_t nextTok()')]
+        self.assertIn('requested == kDiagSwr', step)
+        self.assertLess(step.index('nt01_prm_acquire('), step.index('runSwrSurvey('))
+        self.assertLess(step.index('runSwrSurvey('), step.index('rc = nt01_prm_release', step.index('runSwrSurvey(')))
+        self.assertIn('for (auto &w : wins.view) if (w.map) w.map->release();', audio)
+        self.assertIn('return val == 1 ? queueDiagnostic(kDiagSwr) : EINVAL;', audio)
+        self.assertIn('"nt01_swr_diag", "Read-only VA SoundWire census and gate status"', audio)
+
     def test_lpass_diagnostic_keeps_speaker_traffic_untimed(self):
         audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
         rx = audio[audio.index('void onGlinkReceive('):audio.index('void onWriteDone(')]

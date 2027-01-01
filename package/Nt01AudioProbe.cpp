@@ -26,6 +26,7 @@
 #include "Nt01AudioReach.h"
 #include "Nt01Adsp.h"
 #include "Nt01LpassPrm.h"
+#include "Nt01SwrPassive.h"
 #include "Nt01AudioAbi.h"
 
 extern "C" {
@@ -172,7 +173,7 @@ struct PrmReport {
 struct PrmDiagnostic {
     Nt01PrmLease lease;       // audio worker only
     uint64_t epoch;           // fixed for the current lease, audio worker only
-    volatile uint32_t command; // 0 idle, 1 test, 2 retry known release, 3 executing
+    volatile uint32_t command; // see diagnostic request states below
     Nt01PrmRequest match;     // mailbox below, protected by audio stateLock
     uint64_t matchEpoch;
     uint32_t replyBytes;
@@ -180,7 +181,18 @@ struct PrmDiagnostic {
     PrmReport report;
 };
 PrmDiagnostic gPrm;
-struct sysctl_oid gPrmTestOid, gPrmDiagOid;
+struct sysctl_oid gPrmTestOid, gPrmDiagOid, gSwrTestOid, gSwrDiagOid;
+enum : uint32_t {
+    kDiagClocks = 1u, kDiagRelease = 2u, kDiagSwr = 3u, kDiagInProgress = 4u,
+};
+struct PassiveSwrReport {
+    uint32_t run, scanned;
+    int prmRc;
+    Nt01SwrPassiveResult scanRc;
+    Nt01SwrPassiveReport detail;
+};
+// Private diagnostic snapshots published under stateLock, after MMIO unmaps and PRM release.
+PassiveSwrReport gSwrReport;
 
 void setStage(int32_t s) { __atomic_store_n(&nt01_audio_stats[0], s, __ATOMIC_RELEASE); }
 
@@ -877,6 +889,53 @@ void updatePrmReport(int rc) {
     IOLockUnlock(g.stateLock);
 }
 
+struct SwrWindows {
+    MmioMap view[Nt01SwrWindowCount];
+    uint64_t epoch;
+};
+
+int surveyRead32(void *ctx, Nt01SwrWindow window, uint32_t offset, uint32_t *out) {
+    if (!out || !nt01_swr_passive_allows(window, offset)) return -1;
+    auto &s = *static_cast<SwrWindows *>(ctx);
+    const auto valid = [&s]() {
+        return nt01_adsp_channel_epoch(g.chan) == s.epoch && (s.epoch & 1u) &&
+               gPrm.lease.held == Nt01PrmVoteCount && !gPrm.lease.pending.token;
+    };
+    if (!valid()) return -1;
+    const uint64_t base[] = {
+        NT01_TLMM_BASE + uint64_t(nt01_mic_board.reset_gpio) * 0x1000u,
+        nt01_mic_board.va_macro_pa, nt01_mic_board.tx_macro_pa, nt01_mic_board.va_swr_pa,
+    };
+    static_assert(Nt01SwrWindowCount == 4u && Nt01SwrMaster == 3u,
+                  "passive census must use only the stock VA bus and its prerequisite blocks");
+    const uint32_t bytes = window == Nt01SwrMaster ? 0x10000u : 0x1000u;
+    if (offset > bytes - sizeof(uint32_t)) return -1;
+    MmioMap &w = s.view[window];
+    if (!w.map) {
+        auto *mem = IODeviceMemory::withRange(base[window], bytes);
+        if (!mem) return -1;
+        w.map = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        mem->release();
+        if (w.map) w.va = reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress());
+    }
+    if (!w.va || !valid()) return -1;
+    const uint32_t val = rd32(w.va, offset);
+    if (!valid()) return -1;
+    *out = val;
+    return 0;
+}
+
+void runSwrSurvey(PassiveSwrReport &p, uint64_t epoch) {
+    SwrWindows wins{};
+    wins.epoch = epoch;
+    const Nt01SwrPassiveIo io = {&wins, surveyRead32};
+    p.scanned = 1u;
+    p.scanRc = nt01_swr_passive_scan(&io, &p.detail);
+    // Drop all read-only views before unvoting. Even on failure there is no
+    // board/codec register to restore because the scan never writes one.
+    for (auto &w : wins.view) if (w.map) w.map->release();
+}
+
 void stepPrmDiagnostic(uint32_t mode) {
     const uint32_t requested = __atomic_load_n(&gPrm.command, __ATOMIC_ACQUIRE);
     if (!requested && !gPrm.lease.pending.token) return;
@@ -887,21 +946,37 @@ void stepPrmDiagnostic(uint32_t mode) {
         !__atomic_load_n(&g.toneSel, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g.wantReprobe, __ATOMIC_ACQUIRE);
     if (requested) {
-        __atomic_store_n(&gPrm.command, 3u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPrm.command, kDiagInProgress, __ATOMIC_RELEASE);
+        const bool survey = requested == kDiagSwr;
+        PassiveSwrReport p{};
+        p.scanRc = Nt01SwrPassiveInvalid;
+        p.detail.io_window = Nt01SwrWindowCount;
         int rc;
         if ((gPrm.lease.held || gPrm.lease.pending.token) && epoch != gPrm.epoch) rc = kPrmLinkChanged;
         else if (!ready) rc = kPrmNotReady;
         else if (!idle) rc = kPrmOutputBusy;
-        else if (requested == 2u) rc = gPrm.lease.held || gPrm.lease.pending.token
+        else if (requested == kDiagRelease) rc = gPrm.lease.held || gPrm.lease.pending.token
                                       ? nt01_prm_release(&gPrm.lease) : Nt01PrmInvalid;
         else if (gPrm.lease.held || gPrm.lease.pending.token) rc = Nt01PrmBusy;
         else {
             gPrm.epoch = epoch;
             const Nt01PrmIo io = {nullptr, kPrmPort, exchangePrm};
             rc = nt01_prm_acquire(&gPrm.lease, &io);
-            if (rc == Nt01PrmOk) rc = nt01_prm_release(&gPrm.lease);
+            if (rc == Nt01PrmOk) {
+                if (survey) runSwrSurvey(p, epoch);
+                rc = nt01_prm_release(&gPrm.lease);
+                if (survey && rc == Nt01PrmOk && nt01_adsp_channel_epoch(g.chan) != epoch)
+                    rc = kPrmLinkChanged;
+            }
         }
         updatePrmReport(rc);
+        if (survey) {
+            p.prmRc = rc;
+            IOLockLock(g.stateLock);
+            p.run = gSwrReport.run + 1u;
+            gSwrReport = p;
+            IOLockUnlock(g.stateLock);
+        }
         __atomic_store_n(&gPrm.command, 0u, __ATOMIC_RELEASE);
         return;
     }
@@ -1625,17 +1700,58 @@ int audioReprobeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *r
     return val == 0 ? 0 : EINVAL;
 }
 
+int queueDiagnostic(uint32_t command) {
+    if (!g.stateLock || __atomic_load_n(&gAudioMode, __ATOMIC_ACQUIRE) < 2u) return ENXIO;
+    uint32_t idle = 0u;
+    if (!__atomic_compare_exchange_n(&gPrm.command, &idle, command, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
+    wakeWorker();
+    return 0;
+}
+
 int lpassTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int val = 0;
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr || !val) return err;
-    if (val < 1 || val > 2) return EINVAL;
-    if (!g.stateLock || __atomic_load_n(&gAudioMode, __ATOMIC_ACQUIRE) < 2u) return ENXIO;
-    uint32_t idle = 0u;
-    if (!__atomic_compare_exchange_n(&gPrm.command, &idle, static_cast<uint32_t>(val), false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
-    wakeWorker();
-    return 0;
+    if (val != 1 && val != 2) return EINVAL;
+    return queueDiagnostic(val == 1 ? kDiagClocks : kDiagRelease);
+}
+
+int swrTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = 0;
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr || !val) return err;
+    return val == 1 ? queueDiagnostic(kDiagSwr) : EINVAL;
+}
+
+int swrDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    PassiveSwrReport p{};
+    if (g.stateLock) {
+        IOLockLock(g.stateLock);
+        p = gSwrReport;
+        IOLockUnlock(g.stateLock);
+    }
+    const auto &d = p.detail;
+    const auto &a = d.before.value;
+    const auto &b = d.after.value;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "scope=swr-passive run=%u scanned=%u prm=%d scan=%d gate=%d "
+             "stable=%u tried_tx=%u tx_rc=%d dev=%u id=%012llx ver=%08x status=%08x/%08x "
+             "valid=%02x/%02x reset=%08x:%u/%08x:%u va=%x/%x tx=%x/%x "
+             "comp=%x/%x ee=%x/%x link=%x/%x io=%u:%x",
+             p.run, p.scanned, p.prmRc, int(p.scanRc), int(d.gate),
+             unsigned(d.stable), unsigned(d.attempted_tx), int(d.tx_result),
+             p.scanned && p.scanRc == Nt01SwrPassiveOk ? unsigned(d.tx.device_num) : 0u,
+             p.scanned && p.scanRc == Nt01SwrPassiveOk
+                 ? static_cast<unsigned long long>(d.tx.confirmed_adr) : 0ull,
+             a[Nt01SwrFieldVersion], d.tx.initial_slave_status, d.tx.last_slave_status,
+             d.before.valid, d.after.valid, a[Nt01SwrFieldResetCfg], a[Nt01SwrFieldResetLatch],
+             b[Nt01SwrFieldResetCfg], b[Nt01SwrFieldResetLatch],
+             a[Nt01SwrFieldVaControl], b[Nt01SwrFieldVaControl],
+             a[Nt01SwrFieldTxControl], b[Nt01SwrFieldTxControl],
+             a[Nt01SwrFieldConfig], b[Nt01SwrFieldConfig], a[Nt01SwrFieldOwner], b[Nt01SwrFieldOwner],
+             a[Nt01SwrFieldLink], b[Nt01SwrFieldLink], unsigned(d.io_window), d.io_offset);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
 int lpassDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1720,8 +1836,12 @@ void registerAudioSysctls() {
     sysctl_register_oid(&gReprobeOid);
     registerLpassSysctl(gPrmTestOid, "nt01_lpass_probe", "LPASS: 1 vote then release, 2 retry known cleanup",
                       CTLTYPE_INT | CTLFLAG_RW, "I", lpassTestSysctl);
-    registerLpassSysctl(gPrmDiagOid, "nt01_lpass_diag", "LPASS PRM-only probe results",
+    registerLpassSysctl(gPrmDiagOid, "nt01_lpass_diag", "LPASS PRM diagnostic vote results",
                       CTLTYPE_STRING | CTLFLAG_RD, "A", lpassDiagSysctl);
+    registerLpassSysctl(gSwrTestOid, "nt01_swr_probe", "Write 1 for passive WCD939x TX census while audio is idle",
+                      CTLTYPE_INT | CTLFLAG_RW, "I", swrTestSysctl);
+    registerLpassSysctl(gSwrDiagOid, "nt01_swr_diag", "Read-only VA SoundWire census and gate status",
+                      CTLTYPE_STRING | CTLFLAG_RD, "A", swrDiagSysctl);
 }
 
 }  // namespace

@@ -369,6 +369,7 @@ static void expect_scan(Mock *m, Nt01MicProbeResult result, uint8_t expected)
     Nt01MicSwrSnapshot s = { .device_num = 0xff };
     assert(nt01_mic_probe_read_tx(&ops, &s) == result);
     assert(s.device_num == expected && !m->event_count);
+    assert(s.confirmed_adr == (expected ? UINT64_C(0x000e01170223) : UINT64_C(0)));
     if (result == Nt01MicProbeOk) {
         assert(s.hw_version == m->version && s.initial_slave_status == m->status);
         assert(s.last_slave_status == m->status);

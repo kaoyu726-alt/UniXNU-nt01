@@ -96,6 +96,7 @@ Nt01MicProbeResult nt01_mic_probe_read_tx(const Nt01MicProbeOps *ops, Nt01MicSwr
     if (confirm != nt01_mic_board.tx_adr || ((start ^ snapshot->last_slave_status) & SwrStatusMask))
         return Nt01MicProbeUnstable;
 
+    snapshot->confirmed_adr = confirm;
     snapshot->device_num = (uint8_t)match;
     return Nt01MicProbeOk;
 }

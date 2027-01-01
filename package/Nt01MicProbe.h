@@ -87,6 +87,7 @@ typedef struct {
 /* Snapshot can be kept as evidence after the session closes; its device
  * number cannot be used for further bus I/O without a new qualification. */
 typedef struct {
+    uint64_t confirmed_adr;  /* Enumerator word order; nonzero only after exact TX match. */
     uint32_t hw_version;
     uint32_t initial_slave_status;
     uint32_t last_slave_status;
