@@ -115,6 +115,7 @@ struct AudioState {
     uint32_t graphsOpen, graphsRunning, running, dmaLatched, idleSilence;
     uint64_t nextSeqId, readFrame;
     uint32_t inFlight, sentPeriods, donePeriods, writeStatusErr, lastGprStatus, lastGprOpcode, lastCmdFailStep;
+    uint64_t tdmLaneCfgDiag; // upper 32: phase, lower 32: DSP or host status
     uint32_t underruns, resyncs, dmaStalls, unmatchedRx, tonePhase;
     uint32_t slotBusy[kSlots];
     uint32_t slotToken[kSlots];
@@ -789,32 +790,62 @@ bool graphLifecycle(uint32_t opcode) {
     return a && b;
 }
 
+enum LaneCfgPhase : uint32_t {
+    // Zero-initialized state means not attempted.
+    kLaneCfgPending = 1u, kLaneCfgAck = 2u, kLaneCfgRejected = 3u, kLaneCfgHostError = 4u,
+};
+
+void recordLaneCfg(LaneCfgPhase phase, uint32_t status) {
+    const uint64_t value = (static_cast<uint64_t>(phase) << 32u) | status;
+    __atomic_store_n(&g.tdmLaneCfgDiag, value, __ATOMIC_RELAXED);
+}
+
 bool openSpeakerGraphs() {
+    enum SetupKind : uint32_t {
+        kOpenSpeaker, kCfgSpeakerTail, kOpenPlay, kCfgStream, kCfgShmem, kMap,
+        kCfgSpeakerInterface, kCfgSpeakerLane,
+    };
+    // Keep the old parameter order: interface, lane, clock, media/frame and power.
+    const SetupKind steps[] = {kOpenSpeaker, kCfgSpeakerInterface, kCfgSpeakerLane,
+                               kCfgSpeakerTail, kOpenPlay, kCfgStream, kCfgShmem, kMap};
     uint8_t pkt[NT01_AR_MAX_PACKET];
-    uint32_t tok = 0u, len = 0u;
-    struct Step { uint32_t id; uint32_t kind; };
-    // kind: 0 open-speaker, 1 cfg-speaker, 2 open-play, 3 cfg-stream, 4 cfg-shmem, 5 map
-    for (uint32_t kind = 0u; kind < 6u; ++kind) {
-        tok = nextTok();
+    for (SetupKind kind : steps) {
+        const uint32_t tok = nextTok();
+        uint32_t len = 0u;
         switch (kind) {
-        case 0u: len = nt01_ar_open_speaker_device(pkt, sizeof(pkt), tok); break;
-        case 1u: len = nt01_ar_config_speaker_device(pkt, sizeof(pkt), tok); break;
-        case 2u: len = nt01_ar_open_playback_stream(pkt, sizeof(pkt), tok); break;
-        case 3u: len = nt01_ar_config_playback_stream(pkt, sizeof(pkt), tok); break;
-        case 4u: len = nt01_ar_config_playback_shmem(pkt, sizeof(pkt), tok); break;
-        default: len = nt01_ar_map(pkt, sizeof(pkt), tok, g.dspAddr, kDmaBytes); break;
+        case kOpenSpeaker: len = nt01_ar_open_speaker_device(pkt, sizeof(pkt), tok); break;
+        case kCfgSpeakerInterface: len = nt01_ar_config_speaker_interface(pkt, sizeof(pkt), tok); break;
+        case kCfgSpeakerLane: len = nt01_ar_config_speaker_lane(pkt, sizeof(pkt), tok); break;
+        case kCfgSpeakerTail: len = nt01_ar_config_speaker_device(pkt, sizeof(pkt), tok); break;
+        case kOpenPlay: len = nt01_ar_open_playback_stream(pkt, sizeof(pkt), tok); break;
+        case kCfgStream: len = nt01_ar_config_playback_stream(pkt, sizeof(pkt), tok); break;
+        case kCfgShmem: len = nt01_ar_config_playback_shmem(pkt, sizeof(pkt), tok); break;
+        case kMap: len = nt01_ar_map(pkt, sizeof(pkt), tok, g.dspAddr, kDmaBytes); break;
         }
-        if (!len) { g.lastCmdFailStep = 60u + kind; return false; }
-        Nt01ArAnswer ans;
-        const uint32_t cmdOp = (kind == 5u) ? NT01_AR_OP_MEM_MAP :
-                               (kind == 0u || kind == 2u) ? NT01_AR_OP_GRAPH_OPEN : NT01_AR_OP_SET_CFG;
-        if (!runCommand(len, pkt, cmdOp, tok, &ans, 2000u)) {
-            g.lastCmdFailStep = 54u + kind;
+        if (!len) {
+            if (kind == kCfgSpeakerLane) recordLaneCfg(kLaneCfgHostError, -103u); // no packet built
+            g.lastCmdFailStep = kind < kCfgSpeakerInterface ? 60u + kind : 68u + (kind - kCfgSpeakerInterface);
+            return false;
+        }
+        Nt01ArAnswer ans = {};
+        const uint32_t cmdOp = (kind == kMap) ? NT01_AR_OP_MEM_MAP :
+                              (kind == kOpenSpeaker || kind == kOpenPlay) ? NT01_AR_OP_GRAPH_OPEN : NT01_AR_OP_SET_CFG;
+        if (kind == kCfgSpeakerLane) recordLaneCfg(kLaneCfgPending, 0u);
+        const bool ok = runCommand(len, pkt, cmdOp, tok, &ans, 2000u);
+        if (kind == kCfgSpeakerLane) {
+            if (ans.result_opcode == NT01_AR_OP_SET_CFG) {
+                recordLaneCfg(ok ? kLaneCfgAck : kLaneCfgRejected, ans.status);
+            } else {
+                recordLaneCfg(kLaneCfgHostError, g.lastGprStatus);
+            }
+        }
+        if (!ok) {
+            g.lastCmdFailStep = kind < kCfgSpeakerInterface ? 54u + kind : 66u + (kind - kCfgSpeakerInterface);
             (void)doGraphCmd(NT01_AR_OP_GRAPH_CLOSE, NT01_AR_SG_PLAY, 400u);
             (void)doGraphCmd(NT01_AR_OP_GRAPH_CLOSE, NT01_AR_SG_SPEAKER, 400u);
             return false;
         }
-        if (kind == 5u) g.handle = ans.handle;
+        if (kind == kMap) g.handle = ans.handle;
     }
     g.graphsOpen = 1u;
     g.lastCmdFailStep = 0u;
@@ -1301,6 +1332,7 @@ bool allocSharedBuffers() {
 }
 
 int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    const uint64_t laneCfg = __atomic_load_n(&g.tdmLaneCfgDiag, __ATOMIC_RELAXED);
     char buf[1024];
     snprintf(buf, sizeof(buf),
              "md=%u st=%d i2c=%u cfg=%08x fnd=%x cm=%x am=%x pll=%x "
@@ -1310,7 +1342,7 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              "dn=%u fl=%u we=%u os=%u rs=%u tls=%u pk=%u ie=%u "
              "ierr=%x urx=%u tn=%u rm=%u gn=%u cbW=%llu cbR=%llu "
              "pcfg=%04x/%04x/%04x pone=%u/%u/%u pns=%u "
-             "pedge=%u/%u/%u ptk=%u/%u/%u iedge=%u/%u/%u ione=%u/%u/%u",
+             "pedge=%u/%u/%u ptk=%u/%u/%u iedge=%u/%u/%u ione=%u/%u/%u lc=%u/%08x",
              (unsigned)__atomic_load_n(&gAudioMode, __ATOMIC_RELAXED),
              (int)__atomic_load_n(&nt01_audio_stats[0], __ATOMIC_RELAXED),
              (unsigned)g.i2cReady,
@@ -1364,7 +1396,8 @@ int audioSysctlString(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
              (unsigned)g.tdmPinEdges[0], (unsigned)g.tdmPinEdges[1], (unsigned)g.tdmPinEdges[2],
              (unsigned)g.tdmPinTicks[0], (unsigned)g.tdmPinTicks[1], (unsigned)g.tdmPinTicks[2],
              (unsigned)g.tdmIdleEdges[0], (unsigned)g.tdmIdleEdges[1], (unsigned)g.tdmIdleEdges[2],
-             (unsigned)g.tdmIdleOnes[0], (unsigned)g.tdmIdleOnes[1], (unsigned)g.tdmIdleOnes[2]);
+             (unsigned)g.tdmIdleOnes[0], (unsigned)g.tdmIdleOnes[1], (unsigned)g.tdmIdleOnes[2],
+             (unsigned)(laneCfg >> 32u), (unsigned)(uint32_t)laneCfg);
     (void)oid;
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }

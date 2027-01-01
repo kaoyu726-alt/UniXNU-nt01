@@ -194,7 +194,7 @@ uint32_t nt01_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t 
     return graph_open(out, capacity, token, &sg, &c, m, 3u, l, 3u);
 }
 
-uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t token) {
+uint32_t nt01_ar_config_speaker_interface(uint8_t *out, uint32_t capacity, uint32_t token) {
     Nt01W w;
     begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
@@ -204,9 +204,8 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
      *   +12 u32 slot_mask, +16 u16 nslots_per_frame, +18 u16 slot_width,
      *   +20 u16 sync_mode, +22 u16 invert_sync, +24 u16 ctrl_sync_data_delay, +26 u16 reserved.
      * Values match the proven SM8650 4x32 LPAIF secondary TDM reference (Piano):
-     * sync_mode = TDM_LONG_SYNC_MODE (1), data delay = 1 BCLK, master internal sync, data-out on.
-     * Do NOT send 0x0800106A (it is PARAM_ID_TDM_LANE_CFG, not DMA_DATA_ALIGN; sending
-     * 2 there sets lane_mask=2 and disables physical lane 0 on single-lane TDM). */
+     * sync_mode = TDM_LONG_SYNC_MODE (1), data delay = 1 BCLK, internal sync,
+     * ctrl_data_out_enable = 1. Lane configuration is sent separately. */
     uint32_t at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_INTF);
     put32(&w, NT01_LPAIF_MAIN);         /* lpaif_type = LPAIF (0) */
     put32(&w, NT01_TDM_SECONDARY);      /* intf_idx = TDM_SECONDARY (1) */
@@ -220,20 +219,34 @@ uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
     put16(&w, 1u);                      /* ctrl_sync_data_delay = 1 BCLK */
     put16(&w, 0u);                      /* reserved = 0 */
     param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
 
-    /* PARAM_ID_TDM_LANE_CFG (0x0800106A) - param_id_tdm_lane_cfg_t { u16 lane_mask; u16 reserved; }:
-     * lane 1 only: DT maps tdm1_dout to i2s1_data1 (GPIO124), i.e. the second data line.
-     * 6d7ce250 diag showed SCK toggling and WS=48kHz but DOUT (GPIO124) constant high with
-     * lane_mask=1 -> lane 0 was enabled instead of the wired lane 1. */
-    at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_LANE);
+uint32_t nt01_ar_config_speaker_lane(uint8_t *out, uint32_t capacity, uint32_t token) {
+    Nt01W w;
+    begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    /* Isolate the lane parameter so the SET_CFG reply refers only to this parameter.
+     * Keep mask=2 for comparison with 352d60a1. DT pinmux i2s1_data1 on GPIO124
+     * does not prove the DSP's lane routing; both mask 1 and mask 2 were silent. */
+    const uint32_t at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_TDM_LANE);
     put16(&w, NT01_TDM_LANE_MASK);
     put16(&w, 0u);
     param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t token) {
+    Nt01W w;
+    begin(&w, out, capacity, NT01_AR_APM_IID, token, NT01_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
 
     /* PARAM_ID_HW_INTF_CLK_CFG (0x0800113C) - param_id_hw_intf_clk_cfg_t
      * { clock_id=HW_INTF_CLK_ID_DEFAULT(0), clock_freq=48000*4*32=6144000 Hz,
      *   clock_attri=0, clock_root=0 }: request the TDM bit clock explicitly. */
-    at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_HW_INTF_CLK);
+    uint32_t at = param_begin(&w, NT01_AR_IID_SPEAKER_TDM, NT01_PARAM_HW_INTF_CLK);
     put32(&w, 0u);
     put32(&w, NT01_TDM_CLK_FREQ);
     put32(&w, 0u);

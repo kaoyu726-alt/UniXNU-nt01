@@ -209,37 +209,41 @@ static void testAudioReachPackets(void) {
     assert(testPacket(b, nt01_ar_spf_query(b, sizeof(b), 11u), 1u, NT01_GPR_OP_APM_GET_SPF_STATE) == 24u);
 
     assert(testPacket(b, nt01_ar_open_speaker_device(b, sizeof(b), 12u), 1u, NT01_AR_OP_GRAPH_OPEN) > 24u);
-    uint32_t tdmCfgLen = testPacket(b, nt01_ar_config_speaker_device(b, sizeof(b), 13u), 1u, NT01_AR_OP_SET_CFG);
-    /* Verify PARAM_TDM_INTF (0x0800101B) payload has 4 slots, mask 0x0f, 32-bit width, LPAIF 0, TDM 1 */
-    int foundTdm = 0;
-    for (uint32_t at = 24u; at + 44u <= tdmCfgLen; at += 4u) {
-        if (le32(b + at) == NT01_AR_IID_SPEAKER_TDM && le32(b + at + 4u) == 0x0800101Bu) {
-            foundTdm = 1;
-            const uint8_t *p = b + at + 16u;
-            assert(le32(p) == 0u && le32(p + 4u) == 1u);           /* LPAIF_MAIN=0, TDM_SECONDARY=1 */
-            assert(p[8] == 1u && p[9] == 0u);                       /* sync_src = 1 (internal master) */
-            assert(p[10] == 1u && p[11] == 0u);                     /* ctrl_data_out_enable = 1 */
-            assert(le32(p + 12u) == 0x0fu);                         /* slot_mask=0x0f */
-            assert(p[16] == 4u && p[18] == 32u);                    /* num_slots=4, slot_width=32 */
-            assert(p[20] == 1u && p[21] == 0u);                     /* sync_mode = 1 (TDM_LONG_SYNC_MODE) */
-            assert(p[22] == 0u);                                    /* invert_sync = 0 */
-            assert(p[24] == 1u && p[25] == 0u);                     /* data delay = 1 BCLK */
-            assert(le32(p - 8u) == 32u);                            /* param_end writes align8(28)=32 size */
-        }
+    /* Interface SET_CFG has only TDM_INTF (28-byte body rounded to 32). */
+    assert(testPacket(b, nt01_ar_config_speaker_interface(b, sizeof(b), 13u), 1u, NT01_AR_OP_SET_CFG) == 88u);
+    assert(le32(b + 16u) == 13u && le32(b + 36u) == 48u);
+    assert(le32(b + 40u) == NT01_AR_IID_SPEAKER_TDM && le32(b + 44u) == 0x0800101Bu);
+    assert(le32(b + 48u) == 32u && le32(b + 52u) == 0u);
+    const uint8_t *p = b + 56u;
+    assert(le32(p) == 0u && le32(p + 4u) == 1u);     /* main LPAIF, secondary TDM */
+    assert(le32(p + 8u) == 0x00010001u);           /* internal sync, ctrl_data_out_enable */
+    assert(le32(p + 12u) == 0x0fu);                /* slot mask */
+    assert(le32(p + 16u) == 0x00200004u);          /* 4 slots x 32 bits */
+    assert(le32(p + 20u) == 1u);                   /* long sync, no inversion */
+    assert(le32(p + 24u) == 1u && le32(p + 28u) == 0u); /* 1 BCLK delay, reserved/pad zero */
+
+    /* A separate token and exactly one parameter make this ACK lane-specific. */
+    assert(testPacket(b, nt01_ar_config_speaker_lane(b, sizeof(b), 113u), 1u, NT01_AR_OP_SET_CFG) == 64u);
+    assert(le32(b + 16u) == 113u && le32(b + 36u) == 24u);
+    assert(le32(b + 40u) == NT01_AR_IID_SPEAKER_TDM && le32(b + 44u) == 0x0800106Au);
+    assert(le32(b + 48u) == 8u && le32(b + 52u) == 0u);
+    assert(le32(b + 56u) == 2u && le32(b + 60u) == 0u); /* mask, reserved and pad */
+    assert(nt01_ar_config_speaker_lane(b, 63u, 113u) == 0u);
+
+    /* The tail keeps clock, media, frame and power, in order and without lane. */
+    const uint32_t tailLen = testPacket(b, nt01_ar_config_speaker_device(b, sizeof(b), 114u), 1u, NT01_AR_OP_SET_CFG);
+    assert(tailLen == 152u && le32(b + 16u) == 114u && le32(b + 36u) == tailLen - 40u);
+    const uint32_t tailOffsets[] = {40u, 72u, 104u, 128u};
+    const uint32_t tailIds[] = {0x0800113Cu, 0x08001017u, 0x08001018u, 0x08001176u};
+    const uint32_t tailSizes[] = {16u, 16u, 8u, 8u};
+    for (unsigned n = 0; n < 4u; ++n) {
+        const uint8_t *header = b + tailOffsets[n];
+        assert(le32(header) == NT01_AR_IID_SPEAKER_TDM && le32(header + 4u) == tailIds[n]);
+        assert(le32(header + 8u) == tailSizes[n] && le32(header + 12u) == 0u);
     }
-    assert(foundTdm);
-    /* PARAM_ID_TDM_LANE_CFG 0x0800106A must explicitly enable lane 1 (lane_mask=2, i2s1_data1/GPIO124), and
-     * PARAM_ID_HW_INTF_CLK_CFG 0x0800113C must request the 6.144 MHz TDM bit clock. */
-    int foundLane = 0, foundClk = 0, foundPwr = 0;
-    for (uint32_t at = 24u; at + 24u <= tdmCfgLen; at += 4u) {
-        if (le32(b + at) != NT01_AR_IID_SPEAKER_TDM) continue;
-        const uint32_t pid = le32(b + at + 4u);
-        const uint8_t *p = b + at + 16u;
-        if (pid == 0x0800106Au) { foundLane = 1; assert(p[0] == 2u && p[1] == 0u && p[2] == 0u && p[3] == 0u); }
-        if (pid == 0x0800113Cu) { foundClk = 1; assert(le32(p) == 0u && le32(p + 4u) == 6144000u && le32(p + 8u) == 0u && le32(p + 12u) == 0u); }
-        if (pid == 0x08001176u) { foundPwr = 1; assert(le32(p) == 0u); }
-    }
-    assert(foundLane && foundClk && foundPwr);
+    assert(le32(b + 56u) == 0u && le32(b + 60u) == 6144000u && le32(b + 64u) == 0u && le32(b + 68u) == 0u);
+    assert(le32(b + 88u) == 48000u && le32(b + 92u) == 0x00040020u && le32(b + 96u) == 1u);
+    assert(le32(b + 120u) == 1u && le32(b + 144u) == 0u);
 
     assert(testPacket(b, nt01_ar_open_playback_stream(b, sizeof(b), 14u), 1u, NT01_AR_OP_GRAPH_OPEN) > 100u);
     assert(testPacket(b, nt01_ar_config_playback_stream(b, sizeof(b), 15u), 1u, NT01_AR_OP_SET_CFG) > 100u);

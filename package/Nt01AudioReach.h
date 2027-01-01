@@ -2,7 +2,7 @@
 /* AudioReach / APM GPR packet builders and reply parser for NT01 speaker playback.
  * Topology: GLINK "adsp_apps" (24-byte GPR header, APPS=3 -> ADSP=2, src_port=0x2001):
  *   SG_SPEAKER (0x4005): TDM_SINK (0x0700100E, iid 0x6051) on LPAIF_MAIN(0) TDM_SECONDARY(1),
- *     4 slots x 32-bit @ 48 kHz, slot_mask=0x0f, short sync, internal sync, MSB align.
+ *     4 slots x 32-bit @ 48 kHz, slot_mask=0x0f, long sync, internal sync, MSB align.
  *   SG_PLAY (0x4001): WR_SHMEM (0x6001) -> PCM_DEC (0x6002) -> PCM_CNV (0x6003) -> TDM_SINK (0x6051).
  * Derived from the UniXNU SM8650 AudioReach packet format (PadAudioReach.c).
  */
@@ -73,6 +73,9 @@ enum {
 
 uint32_t nt01_ar_spf_query(uint8_t *out, uint32_t capacity, uint32_t token);
 uint32_t nt01_ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t token);
+/* Send these SET_CFG commands in order: interface, lane, then remaining device parameters. */
+uint32_t nt01_ar_config_speaker_interface(uint8_t *out, uint32_t capacity, uint32_t token);
+uint32_t nt01_ar_config_speaker_lane(uint8_t *out, uint32_t capacity, uint32_t token);
 uint32_t nt01_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t token);
 uint32_t nt01_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t token);
 uint32_t nt01_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t token);
