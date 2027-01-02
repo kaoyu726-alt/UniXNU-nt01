@@ -316,8 +316,8 @@ int nt01_cap_receive(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t now,
  * supplies TX fsgen from VA. Follow the VA fsgen and TX MCLK/DEC0 sequences
  * of lpass-{va,tx}-macro.c without enabling SoundWire or an analog input.
  * The AIF1 mixer is a software channel map; CODEC_DMA already selects bit 0.
- * Use the stock 19.2 MHz TX_CORE_MCLK vote and follow the Linux TX driver
- * in setting bit 0 of FREQ_MCLK (labelled 9.6 MHz there).
+ * CI 53290015719 read back FREQ_MCLK as 0 even with TX MCLK and FS on.
+ * Stock 19.2 MHz tx_core_clk uses FREQ_MCLK = 0x00 (lpass-tx-macro.c:744).
  * No VA FS_CNT_BYPASS request exists for the SM8550 fallback. */
 static const struct {
     uint32_t macro, offset, mask, value, busy;
@@ -325,11 +325,11 @@ static const struct {
     {Nt01CapVa, 0x000u, 0x01u, 0x01u, 0x01u}, /* MCLK_CONTROL */
     {Nt01CapVa, 0x004u, 0x03u, 0x01u, 0x03u}, /* FS_CNT_CONTROL, including CLR */
     {Nt01CapVa, 0x080u, 0x02u, 0x02u, 0x02u}, /* TOP_CFG0: FS broadcast */
-    /* Linux syncs the cached FREQ_MCLK after these gates are on. Keep them
-     * on for both the raw FREQ_MCLK write and its reverse rollback. */
+    /* Keep these gates on if FREQ_MCLK needs a write or rollback.
+     * FREQ_MCLK is still snapshotted and verified when no write is needed. */
     {Nt01CapTx, 0x000u, 0x01u, 0x01u, 0x01u}, /* MCLK_CONTROL */
     {Nt01CapTx, 0x004u, 0x01u, 0x01u, 0x01u}, /* FS_CNT_CONTROL */
-    {Nt01CapTx, 0x090u, 0x01u, 0x01u, 0x00u}, /* FREQ_MCLK */
+    {Nt01CapTx, 0x090u, 0x01u, 0x00u, 0x00u}, /* FREQ_MCLK: 0 for 19.2 MHz */
     {Nt01CapTx, 0x100u, 0x0fu, 0x05u, 0x00u}, /* DEC0 SMIC: SWR_MIC4 */
     {Nt01CapTx, 0x104u, 0x03u, 0x01u, 0x00u}, /* DEC0 source: SWR_MIC */
     {Nt01CapTx, 0x404u, 0x80u, 0x00u, 0x00u}, /* DEC0 ADC_DMIC_SEL: SWR */

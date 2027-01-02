@@ -23,7 +23,7 @@ typedef struct {
 static const struct { unsigned macro; uint32_t offset, initial, enabled; } clock_regs[] = {
     {Nt01CapVa, 0x000, 0xa0, 0xa1}, {Nt01CapVa, 0x004, 0x40, 0x41},
     {Nt01CapVa, 0x080, 0x20, 0x22}, {Nt01CapTx, 0x000, 0x80, 0x81},
-    {Nt01CapTx, 0x004, 0xf0, 0xf1}, {Nt01CapTx, 0x090, 0xa0, 0xa1},
+    {Nt01CapTx, 0x004, 0xf0, 0xf1}, {Nt01CapTx, 0x090, 0xa0, 0xa0},
     {Nt01CapTx, 0x100, 0x22, 0x25}, {Nt01CapTx, 0x104, 0x11, 0x11},
     {Nt01CapTx, 0x404, 0x90, 0x10}, {Nt01CapTx, 0x400, 0x83, 0xb4},
 };
@@ -442,9 +442,10 @@ static void clocked_capture(void)
         begin(&b, mode, 1);
         assert(b.c.report.intf == mode - 10 && b.c.report.stage == CapClockOn);
         advance(&b, CapRead);
-        assert(b.votes == 3 && b.clock_calls == 4 && b.write_count == 10);
-        assert(b.writes[0] == 0 && b.writes[1] == 1 && b.writes[2] == 1 && b.writes[3] == 2);
-        assert(b.writes[4] == 3 && b.writes[5] == 4 && b.writes[6] == 5);
+        static const unsigned enable[] = {0, 1, 1, 2, 3, 4, 6, 8, 9};
+        assert(b.votes == 3 && b.clock_calls == 4 && b.write_count == 9);
+        assert(!memcmp(b.writes, enable, sizeof(enable)));
+        assert(b.reg_reads[5] == 2 && b.clock.saved[5] == 0xa0); /* No FREQ_MCLK write. */
         for (unsigned i = 0; i < Nt01CapClockRegs; ++i) assert(b.regs[i] == clock_regs[i].enabled);
         if (mode == 14) {
             for (unsigned i = 0; i < NT01_CAP_PERIODS; ++i) {
@@ -459,12 +460,12 @@ static void clocked_capture(void)
         assert(b.c.report.rc == (mode == 14 ? CapOk : CapTimeout));
         assert(b.c.report.clk.restored && !b.c.report.clk.held && !b.c.report.blocked);
         assert(!b.c.report.clk.failure.phase);
-        assert(b.write_count == 19 && !b.votes);
-        for (unsigned i = 11; i < b.write_count; ++i) assert(b.writes[i-1] > b.writes[i]);
-        assert(b.writes[13] == 5 && b.writes[14] == 4 && b.writes[15] == 3);
-        assert(b.writes[10] == 9 && b.writes[18] == 0);
+        static const unsigned restore[] = {9, 8, 6, 4, 3, 2, 1, 0};
+        assert(b.write_count == 17 && !b.votes);
+        assert(!memcmp(b.writes + 9, restore, sizeof(restore)));
+        assert(b.reg_reads[5] == 3); /* Final verification still reads FREQ_MCLK. */
     }
-    for (unsigned fail = 1; fail <= 10; ++fail) {
+    for (unsigned fail = 1; fail <= 9; ++fail) {
         Bus b = {0};
         init_clock(&b);
         b.fail_write = fail;
@@ -484,7 +485,7 @@ static void clocked_capture(void)
     assert(b.c.report.blocked && b.c.report.clk.rc == CapRegRestore);
     assert(b.c.report.clk.held == 3 && !b.c.report.clk.restored);
     assert(b.c.report.clk.failure.phase == CapClkRestoreVerify && b.c.report.clk.failure.idx == 9);
-    assert(b.write_count == 11 && b.writes[10] == 9); /* Preserve upstream clocks. */
+    assert(b.write_count == 10 && b.writes[9] == 9); /* Preserve upstream clocks. */
 
     b = (Bus){0};
     init_clock(&b);
@@ -545,7 +546,7 @@ static void clock_register_diagnostics(void)
     b = (Bus){.votes = 3, .fault_reg = 2, .fault_first = 3, .fault_reads = 2, .fault_value = 0x43};
     init_clock(&b);
     assert(!nt01_cap_clock_on(&b.clock, &io) && b.reg_reads[1] == 5);
-    assert(b.write_count == 10 && !b.clock.failure.phase); /* no repeated writes */
+    assert(b.write_count == 9 && !b.clock.failure.phase); /* no repeated writes */
     b.restoring = 1;
     assert(!nt01_cap_clock_off(&b.clock) && b.clock.restored);
 
@@ -567,10 +568,10 @@ static void clock_register_diagnostics(void)
     init_clock(&b);
     assert(!nt01_cap_clock_on(&b.clock, &io));
     b.restoring = 1;
-    assert(nt01_cap_clock_off(&b.clock) == CapRegRestore && b.write_count == 10);
+    assert(nt01_cap_clock_off(&b.clock) == CapRegRestore && b.write_count == 9);
     assert_clock_failure(&b, CapClkRestoreRead, 9, 0x83, 0x83, UINT32_MAX);
 
-    b = (Bus){.votes = 3, .fail_write = 11};
+    b = (Bus){.votes = 3, .fail_write = 10};
     init_clock(&b);
     assert(!nt01_cap_clock_on(&b.clock, &io));
     b.restoring = 1;
@@ -580,11 +581,20 @@ static void clock_register_diagnostics(void)
     b = (Bus){.votes = 3};
     init_clock(&b);
     assert(!nt01_cap_clock_on(&b.clock, &io));
-    b.regs[7] = 0x12; /* A register we did not write changes while on. */
+    b.regs[5] = 0xa1; /* FREQ_MCLK changed externally after the skipped write. */
     b.restoring = 1;
-    assert(nt01_cap_clock_off(&b.clock) == CapRegRestore && b.regs[7] == 0x12);
-    assert_clock_failure(&b, CapClkRestoreVerify, 7, 0x11, 0x11, 0x12);
-    assert(b.write_count == 19); /* No rollback write to the unowned register. */
+    assert(nt01_cap_clock_off(&b.clock) == CapRegRestore && b.regs[5] == 0xa1);
+    assert_clock_failure(&b, CapClkRestoreVerify, 5, 0xa0, 0xa0, 0xa1);
+    assert(b.write_count == 17); /* No rollback write to the unowned register. */
+
+    b = (Bus){.votes = 3};
+    init_clock(&b);
+    b.regs[5] = 0xa1; /* Non-default bit must be cleared with both TX gates on. */
+    assert(!nt01_cap_clock_on(&b.clock, &io) && b.regs[5] == 0xa0);
+    assert(b.write_count == 10 && b.writes[6] == 5);
+    b.restoring = 1;
+    assert(!nt01_cap_clock_off(&b.clock) && b.clock.restored && b.regs[5] == 0xa1);
+    assert(b.write_count == 19 && b.writes[13] == 5);
 }
 
 static void clock_snapshot_mode(void)
@@ -637,6 +647,6 @@ int main(void)
     clocked_capture();
     clock_register_diagnostics();
     clock_snapshot_mode();
-    puts("PASS capture: read-only TX snapshot, gated TX clock order, exact rollback, DMA and ignored packets");
+    puts("PASS capture: read-only TX snapshot, FREQ_MCLK zero/skip and gated rollback, DMA and ignored packets");
     return 0;
 }

@@ -853,6 +853,8 @@ class TestNt01Drivers(unittest.TestCase):
             self.assertIn(field, src)
         self.assertIn('val == 10 ? kDiagCaptureTxProbe', src)
         self.assertIn('nt01_cap_clock_probe(&gCapClock, &io)', clocks)
+        cap = (PKG / 'Nt01Capture.c').read_text(encoding='utf-8')
+        self.assertIn('{Nt01CapTx, 0x090u, 0x01u, 0x00u, 0x00u}', cap)
         self.assertLess(clocks.index('nt01_cap_clock_off('), clocks.index('nt01_prm_step('))
         for forbidden in ('IOLockSleep', 'runCommand(', 'IOSleep(', 'rpmh', 'va_swr_pa', 'lpi_pinctrl_pa'):
             self.assertNotIn(forbidden, clocks)
