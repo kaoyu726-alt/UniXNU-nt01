@@ -31,19 +31,27 @@ enum {
 
 enum {
     CapClkNone, CapClkSnapshotRead, CapClkBusy, CapClkPreWrite, CapClkWrite,
-    CapClkPostWrite, CapClkRestoreRead, CapClkRestoreWrite, CapClkRestoreVerify
+    CapClkPostWrite, CapClkRestoreRead, CapClkRestoreWrite, CapClkRestoreVerify,
+    CapClkTxPreRead, CapClkTxPostRead
 };
 
 typedef struct {
     /* First register failure in this run, preserved across rollback.
-     * idx is zero-based; macro 0 = VA, 1 = TX; unavailable words are UINT32_MAX. */
+     * idx is zero-based (TX sample index for phases 9/10); macro 0 = VA, 1 = TX.
+     * Unavailable words are UINT32_MAX. */
     uint32_t phase, idx, macro, off, saved, exp, got;
 } Nt01CapClockFailure;
+
+enum { Nt01CapTxWords = 7 };
+typedef struct {
+    uint32_t valid, words[Nt01CapTxWords];
+} Nt01CapTxSample;
 
 typedef struct {
     uint32_t restored, held, pending;
     int rc;
     Nt01CapClockFailure failure;
+    Nt01CapTxSample tx_pre, tx_post;
 } Nt01CapClockReport;
 
 typedef struct {
@@ -62,7 +70,7 @@ typedef struct {
     uint32_t handle, sent, done, flight, high_water, last_bytes, ignored, fsr, blocked;
     uint32_t elapsed_ms, span_ms, max_gap_ms, ack_mask, held, cancelled;
     uint32_t ign_stage, ign_len, ign_src, ign_op, ign_w0; /* first ignored; w0 = payload word 0 */
-    uint32_t clocked;
+    uint32_t clocked, tx_probe;
     Nt01CapClockReport clk;
     int rc;
 } Nt01CapReport;
@@ -91,14 +99,17 @@ typedef struct {
 } Nt01CapClockIo;
 typedef struct {
     Nt01CapClockIo io;
-    uint32_t saved[Nt01CapClockRegs], attempted, snapshot, restored;
+    uint32_t saved[Nt01CapClockRegs], attempted, saved_count, restored;
     Nt01CapClockFailure failure;
+    Nt01CapTxSample tx_pre, tx_post;
 } Nt01CapClock;
 
 /* The owner must hold all three PRM votes and have exclusive clock access.
  * No reset/SWR/analog operations; leave the PGA digitally muted. Restore before
  * releasing votes, including after a partial start. */
 int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io);
+/* Sample TX with VA fsgen off/on; only the three VA words can be written. */
+int nt01_cap_clock_probe(Nt01CapClock *c, const Nt01CapClockIo *io);
 int nt01_cap_clock_off(Nt01CapClock *c);
 
 #ifdef __cplusplus

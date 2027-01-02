@@ -14,6 +14,7 @@ typedef struct {
     uint32_t regs[Nt01CapClockRegs];
     unsigned writes[24], write_count, fail_write, votes, clock_calls;
     unsigned reg_reads[Nt01CapClockRegs], fault_reg, fault_first, fault_reads;
+    unsigned probe_reads, fail_probe;
     uint32_t fault_value;
     int fault_read_io;
     int restoring, refuse_restore;
@@ -21,8 +22,8 @@ typedef struct {
 
 static const struct { unsigned macro; uint32_t offset, initial, enabled; } clock_regs[] = {
     {Nt01CapVa, 0x000, 0xa0, 0xa1}, {Nt01CapVa, 0x004, 0x40, 0x41},
-    {Nt01CapVa, 0x080, 0x20, 0x22}, {Nt01CapTx, 0x090, 0xa0, 0xa1},
-    {Nt01CapTx, 0x000, 0x80, 0x81}, {Nt01CapTx, 0x004, 0xf0, 0xf1},
+    {Nt01CapVa, 0x080, 0x20, 0x22}, {Nt01CapTx, 0x000, 0x80, 0x81},
+    {Nt01CapTx, 0x004, 0xf0, 0xf1}, {Nt01CapTx, 0x090, 0xa0, 0xa1},
     {Nt01CapTx, 0x100, 0x22, 0x25}, {Nt01CapTx, 0x104, 0x11, 0x11},
     {Nt01CapTx, 0x404, 0x90, 0x10}, {Nt01CapTx, 0x400, 0x83, 0xb4},
 };
@@ -39,6 +40,18 @@ static int clock_read(void *ctx, unsigned macro, uint32_t offset, uint32_t *valu
 {
     Bus *b = ctx;
     assert(b->votes == 3);
+    if (b->c.report.tx_probe && macro == Nt01CapTx) {
+        static const uint32_t offsets[] = {0x000, 0x004, 0x080, 0x090, 0x100, 0x400, 0x404};
+        const unsigned i = b->probe_reads++;
+        const int after = i >= Nt01CapTxWords;
+        assert(i < 2 * Nt01CapTxWords && offset == offsets[i % Nt01CapTxWords] && !b->restoring);
+        assert(b->write_count == (after ? 4u : 0u));
+        for (unsigned j = 0; j < 3; ++j)
+            assert(b->regs[j] == (after ? clock_regs[j].enabled : clock_regs[j].initial));
+        if (b->probe_reads == b->fail_probe) return -1;
+        *value = (after ? 0x2000u : 0x1000u) | offset;
+        return 0;
+    }
     const unsigned i = clock_index(macro, offset);
     const unsigned n = ++b->reg_reads[i];
     if (b->fault_reg == i + 1u && n >= b->fault_first && n - b->fault_first < b->fault_reads) {
@@ -52,6 +65,9 @@ static int clock_write(void *ctx, unsigned macro, uint32_t offset, uint32_t valu
 {
     Bus *b = ctx;
     assert(b->votes == 3);
+    assert(!b->c.report.tx_probe || macro == Nt01CapVa);
+    if (macro == Nt01CapTx && offset == 0x090)
+        assert((b->regs[3] & 1u) && (b->regs[4] & 1u)); /* MCLK and FS in both directions */
     const unsigned i = clock_index(macro, offset);
     assert(b->write_count < sizeof(b->writes) / sizeof(b->writes[0]));
     b->writes[b->write_count++] = i;
@@ -75,8 +91,11 @@ static int clock_step(void *ctx, uint64_t epoch, int enable, Nt01CapClockReport 
         assert(!b->commands && b->c.report.stage == CapClockOn);
         if (b->votes < 3) { r->held = ++b->votes; return 1; }
         const Nt01CapClockIo io = {b, clock_read, clock_write};
-        r->rc = nt01_cap_clock_on(&b->clock, &io);
+        r->rc = b->c.report.tx_probe ? nt01_cap_clock_probe(&b->clock, &io) :
+                                     nt01_cap_clock_on(&b->clock, &io);
         r->failure = b->clock.failure;
+        r->tx_pre = b->clock.tx_pre;
+        r->tx_post = b->clock.tx_post;
         return r->rc;
     }
     assert(b->c.report.stage == CapClockOff);
@@ -425,6 +444,7 @@ static void clocked_capture(void)
         advance(&b, CapRead);
         assert(b.votes == 3 && b.clock_calls == 4 && b.write_count == 10);
         assert(b.writes[0] == 0 && b.writes[1] == 1 && b.writes[2] == 1 && b.writes[3] == 2);
+        assert(b.writes[4] == 3 && b.writes[5] == 4 && b.writes[6] == 5);
         for (unsigned i = 0; i < Nt01CapClockRegs; ++i) assert(b.regs[i] == clock_regs[i].enabled);
         if (mode == 14) {
             for (unsigned i = 0; i < NT01_CAP_PERIODS; ++i) {
@@ -441,6 +461,7 @@ static void clocked_capture(void)
         assert(!b.c.report.clk.failure.phase);
         assert(b.write_count == 19 && !b.votes);
         for (unsigned i = 11; i < b.write_count; ++i) assert(b.writes[i-1] > b.writes[i]);
+        assert(b.writes[13] == 5 && b.writes[14] == 4 && b.writes[15] == 3);
         assert(b.writes[10] == 9 && b.writes[18] == 0);
     }
     for (unsigned fail = 1; fail <= 10; ++fail) {
@@ -509,12 +530,12 @@ static void clock_register_diagnostics(void)
     assert(nt01_cap_clock_on(&b.clock, &io) == CapRegBusy && !b.write_count);
     assert_clock_failure(&b, CapClkBusy, 9, 0xa3, 0x83, 0xa3);
 
-    b = (Bus){.votes = 3, .fault_reg = 4, .fault_first = 2, .fault_reads = 1, .fault_value = 0xac};
+    b = (Bus){.votes = 3, .fault_reg = 4, .fault_first = 2, .fault_reads = 1, .fault_value = 0x8c};
     init_clock(&b);
     assert(nt01_cap_clock_on(&b.clock, &io) == CapRegIo && b.write_count == 4);
     b.restoring = 1;
     assert(!nt01_cap_clock_off(&b.clock) && b.clock.restored);
-    assert_clock_failure(&b, CapClkPreWrite, 3, 0xa0, 0xa0, 0xac);
+    assert_clock_failure(&b, CapClkPreWrite, 3, 0x80, 0x80, 0x8c);
 
     b = (Bus){.votes = 3, .fail_write = 2};
     init_clock(&b);
@@ -566,6 +587,47 @@ static void clock_register_diagnostics(void)
     assert(b.write_count == 19); /* No rollback write to the unowned register. */
 }
 
+static void clock_snapshot_mode(void)
+{
+    const unsigned failure[] = {0, 4, 11}; /* clean, pre 0x090 fail, post 0x090 fail */
+    for (unsigned n = 0; n < sizeof(failure)/sizeof(failure[0]); ++n) {
+        Bus b = {.fail_probe = failure[n]};
+        init_clock(&b);
+        const Nt01CapIo io = {&b, NULL, NULL, clock_step};
+        nt01_cap_begin(&b.c, &io, b.ms, 3, 10, 0, 1);
+        const Nt01CapReport *r = &b.c.report;
+        assert(r->tx_probe && r->clocked && !r->intf && r->stage == CapClockOn);
+        advance(&b, CapFinish);
+        assert(!r->active && !r->blocked && !r->held && !r->sent && !r->ack_mask && !b.commands);
+        assert(r->clk.restored && !r->clk.held && !r->clk.pending && !b.votes);
+        if (n == 1) {
+            assert(!b.write_count && r->clk.tx_pre.valid == 7 && !r->clk.tx_post.valid);
+            assert(r->clk.failure.phase == CapClkTxPreRead);
+        } else {
+            static const unsigned va_writes[] = {0, 1, 1, 2, 2, 1, 0};
+            assert(b.write_count == 7 && !memcmp(b.writes, va_writes, sizeof(va_writes)));
+            assert(r->clk.tx_pre.valid == 0x7f && r->clk.tx_post.valid == (n ? 7u : 0x7fu));
+            assert(r->clk.tx_pre.words[3] == 0x1090);
+            if (n) assert(r->clk.failure.phase == CapClkTxPostRead && r->clk.failure.saved == 0x1090);
+            else assert(r->clk.tx_post.words[3] == 0x2090 && r->clk.tx_post.words[6] == 0x2404);
+        }
+        if (n) {
+            assert(r->rc == CapClockError && r->clk.rc == CapRegIo);
+            assert(r->clk.failure.idx == 3 && r->clk.failure.macro == Nt01CapTx && r->clk.failure.off == 0x090);
+        } else {
+            assert(r->rc == CapOk && !r->clk.failure.phase);
+            /* The completed snapshot must not fence the next manual capture. */
+            const Nt01Capture prev = b.c;
+            b = (Bus){.c = prev};
+            init_clock(&b);
+            begin(&b, 14, 1);
+            assert(r->run == 2 && r->active && !r->tx_probe && !r->clk.tx_pre.valid && !r->clk.tx_post.valid);
+            advance(&b, CapRead);
+            assert(b.reads == 4 && b.commands == 10);
+        }
+    }
+}
+
 int main(void)
 {
     normal();
@@ -574,6 +636,7 @@ int main(void)
     ignored_packet();
     clocked_capture();
     clock_register_diagnostics();
-    puts("PASS capture: ignored packets, DMA deadlines, all clock failure phases, exact VA/TX rollback");
+    clock_snapshot_mode();
+    puts("PASS capture: read-only TX snapshot, gated TX clock order, exact rollback, DMA and ignored packets");
     return 0;
 }

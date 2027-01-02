@@ -48,10 +48,12 @@ void nt01_cap_begin(Nt01Capture *c, const Nt01CapIo *io, uint64_t now, uint64_t 
     *c = (Nt01Capture){ .serial = serial, .start_ms = now, .epoch = epoch,
         .speaker_handle = speaker_handle };
     c->report.run = run;
-    c->report.clocked = mode == 13u || mode == 14u;
+    c->report.tx_probe = mode == 10u;
+    c->report.clocked = c->report.tx_probe || mode == 13u || mode == 14u;
     c->report.intf = c->report.clocked ? mode - 10u : mode;
-    if (!ready || !io || !io->send || !io->sync || !(epoch & 1u) ||
-        !speaker_handle || (c->report.intf != 3u && c->report.intf != 4u) ||
+    if (!ready || !io || !(epoch & 1u) ||
+        (!c->report.tx_probe && (!io->send || !io->sync || !speaker_handle ||
+                                 (c->report.intf != 3u && c->report.intf != 4u))) ||
         (c->report.clocked && !io->clock)) {
         c->report.rc = CapUnavailable;
         return;
@@ -212,8 +214,8 @@ void nt01_cap_tick(Nt01Capture *c, uint64_t now, uint64_t epoch, uint32_t fsr, i
         if (!r->rc) {
             const int rc = c->io.clock(c->io.ctx, c->epoch, 1, &r->clk);
             if (rc > 0) return;
-            if (rc == 0) { r->stage = CapOpenMic; return; }
-            fail(c, CapClockError, 0u);
+            if (rc == 0 && !r->tx_probe) { r->stage = CapOpenMic; return; }
+            if (rc < 0) fail(c, CapClockError, 0u);
         }
         finish(c, now);
         return;
@@ -286,7 +288,7 @@ int nt01_cap_receive(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t now,
 {
     if (!p || n < NT01_GPR_HEADER_BYTES || word(p + 12u) != NT01_AR_CAPTURE_PORT) return 0;
     Nt01CapReport *r = &c->report;
-    if (!r->active || epoch != c->epoch) return 1;
+    if (!r->active || r->tx_probe || epoch != c->epoch) return 1;
     if (n > NT01_AR_MAX_PACKET || word(p) >> 8u != n || now >= c->deadline_ms) {
         ignore(r, p, n);
         return 1;
@@ -323,16 +325,18 @@ static const struct {
     {Nt01CapVa, 0x000u, 0x01u, 0x01u, 0x01u}, /* MCLK_CONTROL */
     {Nt01CapVa, 0x004u, 0x03u, 0x01u, 0x03u}, /* FS_CNT_CONTROL, including CLR */
     {Nt01CapVa, 0x080u, 0x02u, 0x02u, 0x02u}, /* TOP_CFG0: FS broadcast */
-    {Nt01CapTx, 0x090u, 0x01u, 0x01u, 0x00u}, /* FREQ_MCLK */
+    /* Linux syncs the cached FREQ_MCLK after these gates are on. Keep them
+     * on for both the raw FREQ_MCLK write and its reverse rollback. */
     {Nt01CapTx, 0x000u, 0x01u, 0x01u, 0x01u}, /* MCLK_CONTROL */
     {Nt01CapTx, 0x004u, 0x01u, 0x01u, 0x01u}, /* FS_CNT_CONTROL */
+    {Nt01CapTx, 0x090u, 0x01u, 0x01u, 0x00u}, /* FREQ_MCLK */
     {Nt01CapTx, 0x100u, 0x0fu, 0x05u, 0x00u}, /* DEC0 SMIC: SWR_MIC4 */
     {Nt01CapTx, 0x104u, 0x03u, 0x01u, 0x00u}, /* DEC0 source: SWR_MIC */
     {Nt01CapTx, 0x404u, 0x80u, 0x00u, 0x00u}, /* DEC0 ADC_DMIC_SEL: SWR */
     {Nt01CapTx, 0x400u, 0x3fu, 0x34u, 0x20u}, /* DEC0: clock, mute, 48 kHz */
 };
 
-enum { VaFsIndex = 1u, VaFsClear = 2u, ClockReadbackTries = 3u };
+enum { VaFsIndex = 1u, VaFsClear = 2u, VaClockRegs = 3u, ClockReadbackTries = 3u };
 
 static int clock_fail(Nt01CapClock *c, uint32_t phase, unsigned i, uint32_t exp, uint32_t got, int rc)
 {
@@ -344,20 +348,40 @@ static int clock_fail(Nt01CapClock *c, uint32_t phase, unsigned i, uint32_t exp,
     return rc;
 }
 
-int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
+static int sample_tx(Nt01CapClock *c, const Nt01CapClockIo *io, int after)
+{
+    static const uint32_t offsets[Nt01CapTxWords] = {0x000u, 0x004u, 0x080u, 0x090u,
+                                                   0x100u, 0x400u, 0x404u};
+    Nt01CapTxSample *sample = after ? &c->tx_post : &c->tx_pre;
+    for (unsigned i = 0u; i < Nt01CapTxWords; ++i) {
+        uint32_t word;
+        if (io->read(io->ctx, Nt01CapTx, offsets[i], &word)) {
+            c->failure = (Nt01CapClockFailure){after ? CapClkTxPostRead : CapClkTxPreRead,
+                i, Nt01CapTx, offsets[i], after ? c->tx_pre.words[i] : UINT32_MAX, UINT32_MAX, UINT32_MAX};
+            return CapRegIo;
+        }
+        sample->words[i] = word;
+        sample->valid |= 1u << i;
+    }
+    return 0;
+}
+
+static int clock_on(Nt01CapClock *c, const Nt01CapClockIo *io, int probe)
 {
     if (!c || !io || !io->read || !io->write || c->attempted) return CapRegInvalid;
     *c = (Nt01CapClock){ .io = *io };
+    const unsigned count = probe ? VaClockRegs : Nt01CapClockRegs;
     /* Check all ownership guards before changing any registers. */
-    for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
+    for (unsigned i = 0u; i < count; ++i) {
         const uint32_t busy = cap_clock_regs[i].busy;
         if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &c->saved[i]))
             return clock_fail(c, CapClkSnapshotRead, i, UINT32_MAX, UINT32_MAX, CapRegIo);
         if (c->saved[i] & busy)
             return clock_fail(c, CapClkBusy, i, c->saved[i] & ~busy, c->saved[i], CapRegBusy);
     }
-    c->snapshot = 1u;
-    for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
+    c->saved_count = count;
+    if (probe && sample_tx(c, io, 0)) return CapRegIo;
+    for (unsigned i = 0u; i < count; ++i) {
         const unsigned macro = cap_clock_regs[i].macro;
         const uint32_t off = cap_clock_regs[i].offset;
         const uint32_t value = (c->saved[i] & ~cap_clock_regs[i].mask) | cap_clock_regs[i].value;
@@ -385,7 +409,17 @@ int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
                 return clock_fail(c, CapClkPostWrite, i, value, check, CapRegIo);
         }
     }
-    return 0;
+    return probe ? sample_tx(c, io, 1) : 0;
+}
+
+int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
+{
+    return clock_on(c, io, 0);
+}
+
+int nt01_cap_clock_probe(Nt01CapClock *c, const Nt01CapClockIo *io)
+{
+    return clock_on(c, io, 1);
 }
 
 int nt01_cap_clock_off(Nt01CapClock *c)
@@ -410,15 +444,13 @@ int nt01_cap_clock_off(Nt01CapClock *c)
             return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], check, CapRegRestore);
         c->attempted &= ~bit;
     }
-    if (c->snapshot) {
-        for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
-            uint32_t check;
-            if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &check))
-                return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], UINT32_MAX, CapRegRestore);
-            if (check != c->saved[i])
-                return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], check, CapRegRestore);
-        }
+    for (unsigned i = 0u; i < c->saved_count; ++i) {
+        uint32_t check;
+        if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &check))
+            return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], UINT32_MAX, CapRegRestore);
+        if (check != c->saved[i])
+            return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], check, CapRegRestore);
     }
-    c->restored = c->snapshot;
+    c->restored = c->saved_count != 0u;
     return 0;
 }

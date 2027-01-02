@@ -833,7 +833,7 @@ class TestNt01Drivers(unittest.TestCase):
         src = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
         for name in ('nt01_cap_test', 'nt01_cap_diag'):
             self.assertIn('"' + name + '"', src)
-        self.assertIn('if (val != 3 && val != 4 && val != 13 && val != 14) return EINVAL;', src)
+        self.assertIn('if (val != 3 && val != 4 && val != 10 && val != 13 && val != 14) return EINVAL;', src)
         self.assertNotIn('CTLFLAG_ANYBODY', src)
         self.assertIn('NT01_CAP_BASE == ((kAudioIova | (1ULL << 32u)) + kDmaBytes)', src)
         self.assertIn('g.captureDesc->getPhysicalSegment', src)
@@ -842,13 +842,17 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn('nt01_adsp_send_until(', actor)
         self.assertIn('syncCaptureLines(base, bytes)', actor)
         self.assertIn('!gPrm.lease.pending.token && !gPrm.lease.held', actor)
-        self.assertIn('g.smmuOk && g.captureVa && g.graphsOpen', actor)
+        self.assertIn('g.smmuOk && (txProbe || (g.captureVa && g.graphsOpen))', actor)
         for forbidden in ('runCommand(', 'IOSleep(', 'g.inRing', 'g.dmaVa', 'rpmh', 'nt01_swr_'):
             self.assertNotIn(forbidden, actor)
         clocks = src[src.index('Nt01PrmXferResult capturePrmEnqueue('):src.index('void updatePrmReport(')]
         self.assertIn('nt01_prm_step(', clocks)
         self.assertIn('clk_restored=%u', src)
         self.assertIn('clk_fail=%u/%u/%u/%04x/%08x/%08x/%08x', src)
+        for field in ('tx_pre=', 'tx_post=', 'tx_valid='):
+            self.assertIn(field, src)
+        self.assertIn('val == 10 ? kDiagCaptureTxProbe', src)
+        self.assertIn('nt01_cap_clock_probe(&gCapClock, &io)', clocks)
         self.assertLess(clocks.index('nt01_cap_clock_off('), clocks.index('nt01_prm_step('))
         for forbidden in ('IOLockSleep', 'runCommand(', 'IOSleep(', 'rpmh', 'va_swr_pa', 'lpi_pinctrl_pa'):
             self.assertNotIn(forbidden, clocks)
