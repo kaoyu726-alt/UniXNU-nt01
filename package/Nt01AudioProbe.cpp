@@ -185,7 +185,7 @@ struct PrmDiagnostic {
 PrmDiagnostic gPrm;
 struct sysctl_oid gPrmTestOid, gPrmDiagOid, gSwrTestOid, gSwrDiagOid, gSwrColdTestOid, gSwrColdDiagOid;
 enum : uint32_t {
-    kDiagClocks = 1u, kDiagRelease = 2u, kDiagSwr = 3u, kDiagInProgress = 4u, kDiagSwrCold = 5u,
+    kDiagClocks = 1u, kDiagRelease = 2u, kDiagSwr = 3u, kDiagInProgress = 4u, kDiagSwrCold = 5u, kDiagSwrId = 6u,
 };
 struct PassiveSwrReport {
     uint32_t run, scanned;
@@ -1003,7 +1003,7 @@ int coldWrite32(void *ctx, Nt01SwrColdWindow window, uint32_t offset, uint32_t v
 void coldDelayUs(void *, uint32_t us) { IODelay(us); }
 void coldSleepMs(void *, uint32_t ms) { IOSleep(ms); }
 
-void runSwrCold(ColdSwrReport &c, uint64_t epoch) {
+void runSwrCold(ColdSwrReport &c, uint64_t epoch, bool readId) {
     // Shared rails L15B/L3C are kept powered by Wi-Fi/USB; never vote them off here.
     if (__atomic_load_n(&nt01_wifi_stats[6], __ATOMIC_ACQUIRE) < 7u) {
         c.scanRc = Nt01SwrColdRailsUnready;
@@ -1013,7 +1013,8 @@ void runSwrCold(ColdSwrReport &c, uint64_t epoch) {
     wins.epoch = epoch;
     const Nt01SwrColdIo io = {&wins, coldRead32, coldWrite32, coldDelayUs, coldSleepMs};
     c.scanned = 1u;
-    c.scanRc = nt01_swr_cold_run(&io, &c.detail);
+    c.scanRc = readId ? nt01_swr_cold_read_id(&io, &c.detail)
+                      : nt01_swr_cold_run(&io, &c.detail);
     for (auto &w : wins.view) if (w.map) w.map->release();
 }
 
@@ -1029,7 +1030,7 @@ void stepPrmDiagnostic(uint32_t mode) {
     if (requested) {
         __atomic_store_n(&gPrm.command, kDiagInProgress, __ATOMIC_RELEASE);
         const bool survey = requested == kDiagSwr;
-        const bool cold = requested == kDiagSwrCold;
+        const bool cold = requested == kDiagSwrCold || requested == kDiagSwrId;
         PassiveSwrReport p{};
         p.scanRc = Nt01SwrPassiveInvalid;
         p.detail.io_window = Nt01SwrWindowCount;
@@ -1049,7 +1050,7 @@ void stepPrmDiagnostic(uint32_t mode) {
             rc = nt01_prm_acquire(&gPrm.lease, &io);
             if (rc == Nt01PrmOk) {
                 if (survey) runSwrSurvey(p, epoch);
-                else if (cold) runSwrCold(c, epoch);
+                else if (cold) runSwrCold(c, epoch, requested == kDiagSwrId);
                 rc = nt01_prm_release(&gPrm.lease);
                 if ((survey || cold) && rc == Nt01PrmOk && nt01_adsp_channel_epoch(g.chan) != epoch)
                     rc = kPrmLinkChanged;
@@ -1820,6 +1821,7 @@ int swrColdTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
     int val = 0;
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr || !val) return err;
+    if (val == 2) return queueDiagnostic(kDiagSwrId);
     return val == 1 ? queueDiagnostic(kDiagSwrCold) : EINVAL;
 }
 
@@ -1831,22 +1833,26 @@ int swrColdDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) 
         IOLockUnlock(g.stateLock);
     }
     const auto &d = c.detail;
-    char buf[512];
+    char buf[640];
     snprintf(buf, sizeof(buf),
              "scope=swr-cold run=%u scanned=%u prm=%d rc=%d stage=%u restored=%u "
              "dev=%u id=%012llx ver=%08x params=%08x comp=%08x link=%08x intr=%08x "
              "status=%08x/%08x tx_rc=%d gpio=%08x/%08x va=%x/%x/%x/%x "
-             "lpi=%x/%x/%x/%x io=%u:%x:%u",
+             "lpi=%x/%x/%x/%x io=%u:%x:%u "
+             "scp=%012llx n=%u cmd_rc=%d cmd=%08x fifo=%08x irq=%08x reply=%08x",
              c.run, c.scanned, c.prmRc, int(c.scanRc), d.stage, unsigned(d.restored),
-             c.scanned && c.scanRc == Nt01SwrColdOk ? unsigned(d.tx.device_num) : 0u,
-             c.scanned && c.scanRc == Nt01SwrColdOk
+             c.scanned && d.tx_result == Nt01MicProbeOk ? unsigned(d.tx.device_num) : 0u,
+             c.scanned && d.tx_result == Nt01MicProbeOk
                  ? static_cast<unsigned long long>(d.tx.confirmed_adr) : 0ull,
              d.hw_version, d.comp_params, d.comp_status, d.link_status, d.intr_status,
              d.tx.initial_slave_status, d.tx.last_slave_status, int(d.tx_result),
              d.saved_gpio[0], d.saved_gpio[1],
              d.saved_va[0], d.saved_va[1], d.saved_va[2], d.saved_va[3],
              d.saved_lpi[0], d.saved_lpi[1], d.saved_lpi[2], d.saved_lpi[3],
-             unsigned(d.io_window), d.io_offset, unsigned(d.io_write));
+             unsigned(d.io_window), d.io_offset, unsigned(d.io_write),
+             static_cast<unsigned long long>(d.scp_adr), unsigned(d.scp_count),
+             d.cmd.command ? int(d.cmd_result) : int(Nt01SwrCmdInvalid),
+             d.cmd.command, d.cmd.status, d.cmd.intr, d.cmd.reply);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -1968,7 +1974,7 @@ void registerAudioSysctls() {
                       CTLTYPE_INT | CTLFLAG_RW, "I", swrTestSysctl);
     registerLpassSysctl(gSwrDiagOid, "nt01_swr_diag", "Read-only VA SoundWire census and gate status",
                       CTLTYPE_STRING | CTLFLAG_RD, "A", swrDiagSysctl);
-    registerLpassSysctl(gSwrColdTestOid, "nt01_swr_cold_probe", "Write 1 for reversible VA SoundWire cold TX enumeration",
+    registerLpassSysctl(gSwrColdTestOid, "nt01_swr_cold_probe", "Write 1 for cold TX enumeration, 2 to also read the six SCP ID bytes",
                       CTLTYPE_INT | CTLFLAG_RW, "I", swrColdTestSysctl);
     registerLpassSysctl(gSwrColdDiagOid, "nt01_swr_cold_diag", "Reversible VA SoundWire cold enumeration result",
                       CTLTYPE_STRING | CTLFLAG_RD, "A", swrColdDiagSysctl);

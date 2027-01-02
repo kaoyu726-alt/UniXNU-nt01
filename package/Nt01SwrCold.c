@@ -59,6 +59,8 @@ int nt01_swr_cold_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write
                 offset == NT01_SWR_COLD_M_V2_INTR_STATUS ||
                 offset == NT01_SWR_COLD_M_V2_INTR_CPU_EN ||
                 offset == NT01_SWR_COLD_M_V2_CLK_CTRL ||
+                offset == NT01_SWR_CMD_STATUS ||
+                offset == NT01_SWR_CMD_DATA ||
                 offset == NT01_SWR_COLD_M_V2_LINK_STATUS) {
                 return 1;
             }
@@ -78,6 +80,7 @@ int nt01_swr_cold_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write
                offset == NT01_SWR_COLD_M_MCP_CFG ||
                offset == NT01_SWR_COLD_M_V2_INTR_CPU_EN ||
                offset == NT01_SWR_COLD_M_V2_INTR_CLEAR ||
+               offset == NT01_SWR_CMD_READ ||
                offset == NT01_SWR_COLD_M_V2_CLK_CTRL;
     default:
         return 0;
@@ -121,12 +124,53 @@ static int enum_read32(void *ctx, uint32_t offset, uint32_t *value)
     return rd((ColdCtx *)ctx, Nt01SwrColdMaster, offset, value);
 }
 
-Nt01SwrColdResult nt01_swr_cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *report)
+static int submit_read(void *ctx, uint32_t off, uint32_t value)
+{
+    if (off != NT01_SWR_CMD_READ) return -1;
+    return wr((ColdCtx *)ctx, Nt01SwrColdMaster, off, value);
+}
+
+static void cmd_delay(void *ctx, uint32_t us)
+{
+    const Nt01SwrColdIo *io = ((ColdCtx *)ctx)->io;
+    io->delay_us(io->ctx, us);
+}
+
+static Nt01SwrColdResult read_scp_id(ColdCtx *c)
+{
+    Nt01SwrColdReport *r = c->report;
+    const Nt01SwrCmdIo io = { c, enum_read32, submit_read, cmd_delay };
+    /* Only the measured v2.1 master, one attached TX at slot 1, CPU IRQ masked. */
+    if (r->hw_version != 0x02010000u) return Nt01SwrColdWrongVersion;
+    if (r->tx.device_num != 1u || (r->tx.last_slave_status & 0xffffffu) != 4u)
+        return Nt01SwrColdTxUnconfirmed;
+    uint32_t cpu_en;
+    if (rd(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_INTR_CPU_EN, &cpu_en) || cpu_en)
+        return Nt01SwrColdIoFailed;
+
+    for (unsigned i = 0; i < 6u; ++i) {
+        uint8_t byte = 0;
+        r->cmd_result = nt01_swr_cmd_byte(&io, &r->cmd, r->tx.device_num,
+            (uint8_t)(i + 1u), (uint16_t)(0x50u + i), 0, &byte);
+        if (r->cmd_result != Nt01SwrCmdOk) return Nt01SwrColdCommandFailed;
+        r->scp_adr |= (uint64_t)byte << (8u * i);
+        ++r->scp_count;
+    }
+    if (rd(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_SLV_STATUS, &r->tx.last_slave_status) ||
+        rd(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_LINK_STATUS, &r->link_status))
+        return Nt01SwrColdIoFailed;
+    if (!(r->link_status & LinkActiveBit) ||
+        (r->tx.last_slave_status & 0xffffffu) != 4u) return Nt01SwrColdTxUnconfirmed;
+    return r->scp_adr == r->tx.confirmed_adr ? Nt01SwrColdOk : Nt01SwrColdIdentityMismatch;
+}
+
+static Nt01SwrColdResult cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *report, int read_id)
 {
     if (!report) return Nt01SwrColdInvalid;
     *report = (Nt01SwrColdReport){
         .result = Nt01SwrColdInvalid,
         .tx_result = Nt01MicProbeInvalid,
+        .cmd_result = Nt01SwrCmdInvalid,
         .io_window = Nt01SwrColdWindowCount,
     };
     if (!io || !io->read32 || !io->write32 || !io->delay_us || !io->sleep_ms) {
@@ -302,6 +346,11 @@ Nt01SwrColdResult nt01_swr_cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *
         rc = (report->tx_result == Nt01MicProbeOk) ? Nt01SwrColdOk : Nt01SwrColdTxUnconfirmed;
     }
 
+    if (read_id && rc == Nt01SwrColdOk) {
+        report->stage = 8u;
+        rc = read_scp_id(&ctx);
+    }
+
 unwind:
     /* F. Unconditional reverse rollback with exact readback verification. */
     {
@@ -360,4 +409,14 @@ unwind:
     }
     report->result = rc;
     return rc;
+}
+
+Nt01SwrColdResult nt01_swr_cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *report)
+{
+    return cold_run(io, report, 0);
+}
+
+Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdReport *report)
+{
+    return cold_run(io, report, 1);
 }

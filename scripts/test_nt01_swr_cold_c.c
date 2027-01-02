@@ -25,6 +25,9 @@ typedef struct {
     int force_no_slave;
     int writes;
     int irq_enabled_ever;
+    enum { Good, Busy, Stale, Timeout, WrongTag, WrongByte, CmdError, PopError,
+           Detached, RestoreError, ExtraReply } fault;
+    unsigned commands, pops, polls, pending, delays;
 } MockBus;
 
 static int lpi_idx(uint32_t off)
@@ -81,7 +84,27 @@ static int mock_read(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t *val
         case NT01_SWR_COLD_M_MCP_SLV_STATUS:
             *val = m->force_no_slave ? 0u : m->slv_status;
             return 0;
-        case NT01_SWR_COLD_M_V2_INTR_STATUS: *val = 0x2u; return 0;
+        case NT01_SWR_COLD_M_V2_INTR_STATUS:
+            *val = m->fault == CmdError && m->commands ? 0x86u : 6u;
+            return 0;
+        case 0x5050u:
+            assert(++m->polls <= 64u);
+            if (m->fault == Busy) *val = 1u << 8u;
+            else if (m->fault == Stale) *val = 1u << 16u;
+            else if (m->pending && m->fault == ExtraReply) *val = 2u << 16u;
+            else *val = m->pending && m->fault != Timeout ? 1u << 16u : 0u;
+            return 0;
+        case 0x5040u: {
+            static const uint8_t wire[6] = {0x23, 0x02, 0x17, 0x01, 0x0e, 0x00};
+            assert(m->pending && m->pops < 6u);
+            if (m->fault == PopError) return -1;
+            *val = (m->commands << 8u) | wire[m->pops++];
+            if (m->fault == WrongTag && m->commands == 3u) *val ^= 0x100u;
+            if (m->fault == WrongByte && m->commands == 6u) *val ^= 1u;
+            if (m->fault == Detached && m->commands == 6u) m->slv_status = 0u;
+            m->pending = 0;
+            return 0;
+        }
         case NT01_SWR_COLD_M_V2_INTR_CPU_EN: *val = m->intr_cpu_en; return 0;
         case NT01_SWR_COLD_M_V2_CLK_CTRL: *val = m->clk_ctrl; return 0;
         case NT01_SWR_COLD_M_V2_LINK_STATUS:
@@ -108,7 +131,11 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
     MockBus *m = (MockBus *)ctx;
     m->writes++;
     if (w == Nt01SwrColdGpio107) {
-        if (off == NT01_SWR_COLD_GPIO_CFG) { m->gpio_cfg = val; return 0; }
+        if (off == NT01_SWR_COLD_GPIO_CFG) {
+            if (m->fault == RestoreError && m->commands && val == 1u) return -1;
+            m->gpio_cfg = val;
+            return 0;
+        }
         if (off == NT01_SWR_COLD_GPIO_IO) { m->gpio_io = val & 2u; return 0; }
         return -1;
     }
@@ -127,6 +154,12 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
     if (w == Nt01SwrColdMaster) {
         if ((m->va[2] & 3u) != 1u) return -1;
         switch (off) {
+        case 0x5024u:
+            assert(!m->pending && m->commands < 6u && !m->intr_cpu_en && m->clk_ctrl);
+            assert(val == 0x01110050u + m->commands * 0x10001u);
+            ++m->commands;
+            m->pending = 1u;
+            return 0;
         case NT01_SWR_COLD_M_COMP_CFG: m->comp_cfg = val; return 0;
         case NT01_SWR_COLD_M_COMP_SW_RESET: return 0;
         case NT01_SWR_COLD_M_LINK_MANAGER_EE: m->link_mgr = val; return 0;
@@ -146,7 +179,12 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
     return -1;
 }
 
-static void mock_delay(void *ctx, uint32_t us) { (void)ctx; (void)us; }
+static void mock_delay(void *ctx, uint32_t us)
+{
+    MockBus *m = ctx;
+    assert(us <= 500u);
+    ++m->delays;
+}
 static void mock_sleep(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
 
 static MockBus base_bus(void)
@@ -172,6 +210,117 @@ static void assert_restored(const MockBus *m)
     assert(m->comp_cfg == 0u);
     assert(m->clk_ctrl == 0u);
     assert(m->irq_enabled_ever == 0);
+}
+
+static MockBus measured_bus(void)
+{
+    MockBus m = base_bus();
+    m.hw_version = 0x02010000u;
+    m.slv_status = 4u;
+    m.dev_id[1] = m.dev_id[3];
+    return m;
+}
+
+/* Exercise the dormant write branch against an independent bus. No live
+ * backend in this probe accepts the WR_CMD offset. */
+static int test_wr_read(void *ctx, uint32_t off, uint32_t *value)
+{
+    MockBus *m = ctx;
+    assert(off == 0x5000u || off == 0x5050u);
+    *value = 0;
+    if (off == 0x5050u && m->pending) {
+        *value = 0x100u;
+        m->pending = 0u;
+    }
+    return 0;
+}
+
+static int test_wr_submit(void *ctx, uint32_t off, uint32_t value)
+{
+    MockBus *m = ctx;
+    assert(off == 0x5020u && value == 0xa51e1234u);
+    m->pending = 1u;
+    ++m->commands;
+    return 0;
+}
+
+static void test_fifo(void)
+{
+    MockBus m = measured_bus();
+    Nt01SwrColdIo io = { &m, mock_read, mock_write, mock_delay, mock_sleep };
+    Nt01SwrColdReport r;
+    assert(!nt01_swr_cold_allows(Nt01SwrColdMaster, 0x5020u, 1));
+    assert(!nt01_swr_cold_allows(Nt01SwrColdMaster, 0x5024u, 0));
+    assert(!nt01_swr_cold_allows(Nt01SwrColdMaster, 0x5040u, 1));
+    assert(!nt01_swr_cold_allows(Nt01SwrColdMaster, 0x5050u, 1));
+    assert(nt01_swr_cold_run(&io, &r) == Nt01SwrColdOk);
+    assert(r.stage == 7u && !m.commands && !m.polls);
+    assert_restored(&m);
+
+    m = measured_bus();
+    assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdOk);
+    assert(r.stage == 8u && r.scp_count == 6u && r.scp_adr == UINT64_C(0x000e01170223));
+    assert(r.restored && m.commands == 6u && m.pops == 6u && r.cmd_result == Nt01SwrCmdOk);
+    assert(r.cmd.command == 0x01160055u && r.cmd.reply == 0x600u);
+    assert_restored(&m);
+
+    const struct {
+        int fault;
+        Nt01SwrCmdResult result;
+        unsigned commands, valid;
+    } errors[] = {
+        {Busy, Nt01SwrCmdBusyTimeout, 0, 0},
+        {Stale, Nt01SwrCmdUnexpectedData, 0, 0},
+        {Timeout, Nt01SwrCmdReadTimeout, 1, 0},
+        {WrongTag, Nt01SwrCmdIdMismatch, 3, 2},
+        {CmdError, Nt01SwrCmdFault, 1, 0},
+        {PopError, Nt01SwrCmdIoFailed, 1, 0},
+        {ExtraReply, Nt01SwrCmdUnexpectedData, 1, 0},
+    };
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        m = measured_bus();
+        m.fault = errors[i].fault;
+        assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdCommandFailed);
+        assert(r.cmd_result == errors[i].result && r.scp_count == errors[i].valid);
+        assert(r.restored && m.commands == errors[i].commands && m.delays < 24u);
+        if (m.fault == PopError) assert(r.io_offset == 0x5040u && !r.io_write);
+        assert_restored(&m);
+    }
+    m = measured_bus();
+    m.fault = WrongByte;
+    assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdIdentityMismatch);
+    assert(r.restored && r.scp_count == 6u && r.scp_adr != r.tx.confirmed_adr);
+    assert_restored(&m);
+    m = measured_bus();
+    m.fault = Detached;
+    assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdTxUnconfirmed);
+    assert(r.restored && m.commands == 6u);
+    assert_restored(&m);
+    m = measured_bus();
+    m.slv_status |= 1u << 4u;
+    m.dev_id[2] = 0x1234u;
+    assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdTxUnconfirmed);
+    assert(r.restored && !m.commands);
+    assert_restored(&m);
+    m = measured_bus();
+    m.hw_version = 0x02000000u;
+    assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdWrongVersion);
+    assert(r.restored && !m.commands);
+    assert_restored(&m);
+    m = measured_bus();
+    m.fault = RestoreError;
+    assert(nt01_swr_cold_read_id(&io, &r) == Nt01SwrColdRestoreFailed);
+    assert(!r.restored && r.io_window == Nt01SwrColdGpio107);
+
+    m = measured_bus();
+    const Nt01SwrCmdIo cmd = { &m, test_wr_read, test_wr_submit, mock_delay };
+    Nt01SwrCmdTrace trace;
+    uint8_t byte = 0xa5;
+    assert(nt01_swr_cmd_byte(&cmd, &trace, 1, 15, 0, 1, &byte) == Nt01SwrCmdInvalid);
+    assert(nt01_swr_cmd_byte(&cmd, &trace, 15, 1, 0, 1, &byte) == Nt01SwrCmdInvalid);
+    assert(!m.commands);
+    assert(nt01_swr_cmd_byte(&cmd, &trace, 1, 14, 0x1234, 1, &byte) == Nt01SwrCmdOk);
+    assert(m.commands == 1u && !m.pending && m.delays == 2u);
 }
 
 int main(void)
@@ -237,6 +386,7 @@ int main(void)
         assert_restored(&m);
     }
 
-    printf("PASS test_nt01_swr_cold_c (6 scenarios)\n");
+    test_fifo();
+    printf("PASS test_nt01_swr_cold_c (cold enumeration, SCP FIFO, faults and rollback)\n");
     return 0;
 }

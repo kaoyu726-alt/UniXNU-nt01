@@ -4,6 +4,7 @@
 #define NT01_SWR_COLD_H
 
 #include "Nt01MicProbe.h"
+#include "Nt01SwrCmd.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,6 +65,8 @@ typedef enum {
     Nt01SwrColdLinkTimeout = -45,
     Nt01SwrColdTxUnconfirmed = -46,
     Nt01SwrColdRestoreFailed = -47,
+    Nt01SwrColdCommandFailed = -48,
+    Nt01SwrColdIdentityMismatch = -49,
 } Nt01SwrColdResult;
 
 typedef struct {
@@ -83,6 +86,10 @@ typedef struct {
     Nt01SwrColdWindow io_window;
     uint8_t io_write;
     uint8_t restored;
+    uint8_t scp_count;
+    uint64_t scp_adr; /* SCP_DEVID_0 in bits 7:0, matching the Qualcomm enumerator. */
+    Nt01SwrCmdTrace cmd;
+    Nt01SwrCmdResult cmd_result;
 } Nt01SwrColdReport;
 
 typedef struct {
@@ -94,6 +101,7 @@ typedef struct {
 } Nt01SwrColdIo;
 
 int nt01_swr_cold_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write);
+Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdReport *report);
 Nt01SwrColdResult nt01_swr_cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *report);
 
 #ifdef __cplusplus
