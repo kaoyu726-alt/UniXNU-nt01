@@ -197,7 +197,9 @@ static const uint32_t cold_master_regs[] = {
     NT01_SWR_COLD_M_ENUMERATOR_CFG, NT01_SWR_COLD_M_MCP_FRAME_CTRL_BANK0,
 };
 
-static Nt01SwrColdResult cold_restore(ColdCtx *ctx)
+static int mic_replay_master(ColdCtx *c, Nt01SwrAmic1 *m);
+
+static Nt01SwrColdResult cold_restore(ColdCtx *ctx, Nt01SwrAmic1 *mic)
 {
     Nt01SwrColdReport *report = ctx->report;
     /* F. Unconditional reverse rollback with exact readback verification. */
@@ -215,7 +217,17 @@ static Nt01SwrColdResult cold_restore(ColdCtx *ctx)
             if (restore_write(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_CFG, report->saved_gpio[0])) restore_ok = 0;
         }
         if ((report->touched & TouchMaster) && report->exact_master) {
-            /* Clear W1C IRQs and restore configuration before disabling the link. */
+            uint32_t clk;
+            if (read_for_check(ctx, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_CLK_CTRL,
+                               &clk, report->saved_master[0])) {
+                restore_ok = 0;
+            } else if (clk & 1u) {
+                /* A zero write did not clear CLK_START on v2.1; reset before replaying configuration. */
+                if (restore_write(ctx, Nt01SwrColdMaster, NT01_SWR_COLD_M_COMP_SW_RESET, 1u))
+                    restore_ok = 0;
+                cmd_delay(ctx, 150u);
+                if (mic_replay_master(ctx, mic)) restore_ok = 0;
+            }
             if (restore_write(ctx, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_INTR_CLEAR, UINT32_MAX))
                 restore_ok = 0;
             for (unsigned i = sizeof(cold_master_regs) / sizeof(*cold_master_regs); i-- > 0u;) {
@@ -470,7 +482,7 @@ static Nt01SwrColdResult cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *re
 
 unwind:
     if (!hold) {
-        const Nt01SwrColdResult restore = cold_restore(&ctx);
+        const Nt01SwrColdResult restore = cold_restore(&ctx, 0);
         if (rc == Nt01SwrColdOk) rc = restore;
     }
     report->result = rc;
@@ -488,13 +500,14 @@ Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdRepo
 }
 
 enum { MicBiasCharge = 0, MicBias = 8, MicHpf = 10, MicRate = 12, MicHostDiv = 14,
-       MicSlaveCh = 19, MicMasterCh = 20, MicFrame = Nt01SwrAmicRegs - 1u,
+       MicSlaveCh = 18, MicMasterCh = 19, MicFrame = Nt01SwrAmicRegs - 1u,
        MicScpStatus = 0x0044, MicScpFrame = 0x0060,
        MicMasterBankMask = 1u, MicScpBankShift = 6u, MicScpBankMask = 1u << MicScpBankShift,
        MicFrameConfig = 0x0002010fu };
 
 /* Stock DTBO[16]: ADC1 uses slave port index 0 (DPN1), master port 2, channel 1.
  * The AMIC1 mixer chooses ADC_LP: UC1 offset 0, lane 1, (2 * 4.8 MHz / 4.8 MHz) - 1 SI.
+ * DPN1 is a simple port; it need not implement SI MSB or Offset2.
  * See vendor-wcd939x.c (init_reg, micbias_control, enable_req), vendor-swr.c
  * (swrm_copy_data_port_config, enable_bank_switch), and the WCD939x/SWR register headers. */
 static const struct {
@@ -519,7 +532,6 @@ static const struct {
     {0x3410, 0, 0, 0x0f, 0x05}, /* TXD0 analog ADC_LP */
     {0x00e0, 0x10, 0, 0x01, 1}, /* SCP HOST_CLK_DIV2, on dev 1 only */
     {0x0122, 0x10, 0, 0xff, 1}, /* DPN1 sample interval LSB */
-    {0x0123, 0x10, 0, 0xff, 0}, /* SI MSB */
     {0x0124, 0x10, 0, 0xff, 0}, /* Offset1 */
     {0x0128, 0x10, 0, 0xff, 1}, /* Lane1 */
     {0x0120, 0x10, 0, 0xff, 1}, /* DPN1 ChannelEn */
@@ -527,7 +539,6 @@ static const struct {
     {0x1228, 0x40, 1, 0xff, 1}, /* master lane */
     {0x1234, 0x40, 1, 0xff, 0xf0}, /* vendor HSTOP=15, HSTART=0 */
     {0x123c, 0x40, 1, 0xff, 0}, /* master SI MSB */
-    {0x0125, 0x10, 0, 0xff, 0}, /* DPN1 Offset2 */
     {0x101c, 0x40, 1, 0xff07ff, MicFrameConfig}, /* 50x16, 9.6 -> 4.8 MHz, SSP=3-1 */
 };
 _Static_assert(sizeof(amic_regs) / sizeof(*amic_regs) == Nt01SwrAmicRegs, "AMIC1 rollback slots");
@@ -598,9 +609,22 @@ static int mic_write(ColdCtx *c, Nt01SwrAmic1 *m, unsigned i, unsigned bank, uin
            check(c, amic_regs[i].master ? Nt01SwrColdMaster + 1u : FaultCodec, mic_reg(i, bank), want, got);
 }
 
+/* COMP_SW_RESET can also reset the snapshotted banked master configuration. */
+static int mic_replay_master(ColdCtx *c, Nt01SwrAmic1 *m)
+{
+    if (!m || m->stage < 3u) return 0;
+    const unsigned bank = m->bank ^ 1u;
+    int rc = 0;
+    if (m->bank && mic_write(c, m, MicFrame, m->bank, m->master_frame)) rc = -1;
+    for (unsigned i = Nt01SwrAmicRegs; i-- > 0u;)
+        if (amic_regs[i].master && mic_write(c, m, i, bank, m->saved[i])) rc = -1;
+    return rc;
+}
+
 static int mic_select_bank(ColdCtx *c, Nt01SwrAmic1 *m, unsigned bank, uint8_t frame)
 {
     const Nt01SwrCmdIo io = { c, enum_read32, mic_submit, cmd_delay };
+    /* SCP FrameCtrl is write-only; verify the switch via master and slave status. */
     const uint16_t reg = (uint16_t)(MicScpFrame + bank * 0x10u);
     if (mic_link(c)) return -1;
     c->report->cmd_result = nt01_swr_cmd_bank(&io, &c->report->cmd, bank, frame);
@@ -612,14 +636,10 @@ static int mic_select_bank(ColdCtx *c, Nt01SwrAmic1 *m, unsigned bank, uint8_t f
         if (read_for_check(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &master, bank)) return -1;
         last = (Nt01SwrFault){NT01_SWR_COLD_M_MCP_STATUS, bank, master & MicMasterBankMask, Nt01SwrColdMaster + 1u};
         if (last.got == bank) {
-            uint8_t slave, got;
+            uint8_t slave;
             if (mic_byte(c, m, MicScpStatus, 0, &slave)) return -1;
             last = (Nt01SwrFault){MicScpStatus, bank << MicScpBankShift, slave & MicScpBankMask, FaultCodec};
-            if (last.got == last.exp) {
-                if (mic_byte(c, m, reg, 0, &got)) return -1;
-                if (got == frame) return 0;
-                last = (Nt01SwrFault){reg, frame, got, FaultCodec};
-            }
+            if (last.got == last.exp) return 0;
         }
         c->io->sleep_ms(c->io->ctx, 1u);
     }
@@ -649,10 +669,7 @@ int nt01_swr_amic1_on(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
         return m->rc;
     m->bank = (uint8_t)(status & MicMasterBankMask);
     const unsigned bank = m->bank ^ 1u;
-    /* The codec still has reset frame values until the first broadcast. */
-    if (mic_byte(&c, m, MicScpFrame, 0, &m->frame[0]) ||
-        mic_byte(&c, m, MicScpFrame + 0x10u, 0, &m->frame[1]) ||
-        mic_access(&c, m, MicFrame, m->bank, 0, &m->master_frame) ||
+    if (mic_access(&c, m, MicFrame, m->bank, 0, &m->master_frame) ||
         mic_access(&c, m, MicMasterCh, m->bank, 0, &old_master) ||
         check(&c, Nt01SwrColdMaster + 1u, mic_reg(MicMasterCh, m->bank), 0, old_master & 0xff000000u) ||
         mic_access(&c, m, MicSlaveCh, m->bank, 0, &old_slave) ||
@@ -694,34 +711,11 @@ int nt01_swr_amic1_off(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
     ColdCtx c = {io, &m->cold, &m->undo};
     const unsigned bank = m->bank ^ 1u;
     int ok = 1;
-    int adjusted_frame = 0;
-    if (m->bank_attempted) {
-        const uint32_t frame = (m->master_frame & ~0xffu) | m->frame[m->bank];
-        if (frame != m->master_frame) {
-            uint32_t status;
-            if (read_for_check(&c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &status, bank)) ok = 0;
-            else if ((status & MicMasterBankMask) == bank) {
-                /* Match the codec's saved geometry before selecting the original bank. */
-                adjusted_frame = 1;
-                if (mic_write(&c, m, MicFrame, m->bank, frame)) ok = 0;
-            }
-        }
-        if (mic_select_bank(&c, m, m->bank, m->frame[m->bank])) ok = 0;
-    }
+    if (m->bank_attempted && mic_select_bank(&c, m, m->bank, (uint8_t)m->master_frame)) ok = 0;
     for (unsigned i = Nt01SwrAmicRegs; i-- > 0u;)
         if ((m->attempted & (1u << i)) && mic_write(&c, m, i, bank, m->saved[i])) ok = 0;
 
-    if (m->bank_attempted && m->frame[bank] != (uint8_t)MicFrameConfig) {
-        /* An SCP frame write selects that bank. Restore the now-disabled bank,
-         * then select the original bank again before dropping the cold link. */
-        const uint32_t old = m->saved[MicFrame];
-        if (mic_write(&c, m, MicFrame, bank, (old & ~0xffu) | m->frame[bank]) ||
-            mic_select_bank(&c, m, bank, m->frame[bank])) ok = 0;
-        if (mic_select_bank(&c, m, m->bank, m->frame[m->bank]) || mic_write(&c, m, MicFrame, bank, old)) ok = 0;
-    }
-    /* Bank 0 is covered by the exact cold snapshot below. */
-    if (adjusted_frame && m->bank && mic_write(&c, m, MicFrame, m->bank, m->master_frame)) ok = 0;
-    if (cold_restore(&c)) ok = 0;
+    if (cold_restore(&c, m)) ok = 0;
     m->restored = (uint8_t)ok;
     return ok ? Nt01SwrColdOk : Nt01SwrColdRestoreFailed;
 }

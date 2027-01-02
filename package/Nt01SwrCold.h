@@ -106,7 +106,7 @@ int nt01_swr_cold_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write
 Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdReport *report);
 Nt01SwrColdResult nt01_swr_cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *report);
 
-enum { Nt01SwrAmicRegs = 26 };
+enum { Nt01SwrAmicRegs = 24 };
 /* sub: 1..4 = cold window + 1, 5 = codec/SCP, 6 = identity guard;
  * OR 0x10 for a failed read, 0x20 for a failed write (got is then the codec command rc or 0). */
 typedef struct {
@@ -120,7 +120,7 @@ typedef struct {
     uint32_t stage, master_frame;
     Nt01SwrFault fault, undo;
     int rc;
-    uint8_t bank, frame[2], bank_attempted, cmd_id, restored;
+    uint8_t bank, bank_attempted, cmd_id, restored;
 } Nt01SwrAmic1;
 
 int nt01_swr_amic1_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write);
