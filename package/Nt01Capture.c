@@ -314,7 +314,8 @@ int nt01_cap_receive(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t now,
  * supplies TX fsgen from VA. Follow the VA fsgen and TX MCLK/DEC0 sequences
  * of lpass-{va,tx}-macro.c without enabling SoundWire or an analog input.
  * The AIF1 mixer is a software channel map; CODEC_DMA already selects bit 0.
- * The 19.2 MHz PRM parent /2 gives the 9.6 MHz local TX setting (bit 0).
+ * Use the stock 19.2 MHz TX_CORE_MCLK vote and follow the Linux TX driver
+ * in setting bit 0 of FREQ_MCLK (labelled 9.6 MHz there).
  * No VA FS_CNT_BYPASS request exists for the SM8550 fallback. */
 static const struct {
     uint32_t macro, offset, mask, value, busy;
@@ -331,27 +332,58 @@ static const struct {
     {Nt01CapTx, 0x400u, 0x3fu, 0x34u, 0x20u}, /* DEC0: clock, mute, 48 kHz */
 };
 
+enum { VaFsIndex = 1u, VaFsClear = 2u, ClockReadbackTries = 3u };
+
+static int clock_fail(Nt01CapClock *c, uint32_t phase, unsigned i, uint32_t exp, uint32_t got, int rc)
+{
+    if (!c->failure.phase) {
+        const uint32_t saved = phase == CapClkSnapshotRead ? UINT32_MAX : c->saved[i];
+        c->failure = (Nt01CapClockFailure){phase, i, cap_clock_regs[i].macro,
+            cap_clock_regs[i].offset, saved, exp, got};
+    }
+    return rc;
+}
+
 int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
 {
     if (!c || !io || !io->read || !io->write || c->attempted) return CapRegInvalid;
     *c = (Nt01CapClock){ .io = *io };
     /* Check all ownership guards before changing any registers. */
     for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
+        const uint32_t busy = cap_clock_regs[i].busy;
         if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &c->saved[i]))
-            return CapRegIo;
-        if (c->saved[i] & cap_clock_regs[i].busy) return CapRegBusy;
+            return clock_fail(c, CapClkSnapshotRead, i, UINT32_MAX, UINT32_MAX, CapRegIo);
+        if (c->saved[i] & busy)
+            return clock_fail(c, CapClkBusy, i, c->saved[i] & ~busy, c->saved[i], CapRegBusy);
     }
     c->snapshot = 1u;
     for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
         const unsigned macro = cap_clock_regs[i].macro;
         const uint32_t off = cap_clock_regs[i].offset;
         const uint32_t value = (c->saved[i] & ~cap_clock_regs[i].mask) | cap_clock_regs[i].value;
-        uint32_t check;
-        if (io->read(io->ctx, macro, off, &check) || check != c->saved[i]) return CapRegIo;
+        uint32_t check = UINT32_MAX;
+        if (io->read(io->ctx, macro, off, &check))
+            return clock_fail(c, CapClkPreWrite, i, c->saved[i], UINT32_MAX, CapRegIo);
+        if (check != c->saved[i])
+            return clock_fail(c, CapClkPreWrite, i, c->saved[i], check, CapRegIo);
+        const int pulse = i == VaFsIndex;
+        if (!pulse && value == check) continue; /* No write, no register ownership. */
         c->attempted |= 1u << i; /* Include an ambiguous failed write in the unwind. */
-        if (i == 1u && io->write(io->ctx, macro, off, value | 2u)) return CapRegIo;
-        if ((i == 1u || value != check) && io->write(io->ctx, macro, off, value)) return CapRegIo;
-        if (io->read(io->ctx, macro, off, &check) || check != value) return CapRegIo;
+        if (pulse && io->write(io->ctx, macro, off, value | VaFsClear))
+            return clock_fail(c, CapClkWrite, i, value | VaFsClear, UINT32_MAX, CapRegIo);
+        if (io->write(io->ctx, macro, off, value))
+            return clock_fail(c, CapClkWrite, i, value, UINT32_MAX, CapRegIo);
+        /* A clock-domain latch can still expose the prior word (or the VA
+         * clear pulse). Allow a bounded re-read, not a retry of any write.
+         * Require the complete target word and fail on any other value. */
+        for (unsigned n = 0u; n < ClockReadbackTries; ++n) {
+            if (io->read(io->ctx, macro, off, &check))
+                return clock_fail(c, CapClkPostWrite, i, value, UINT32_MAX, CapRegIo);
+            if (check == value) break;
+            if (n + 1u == ClockReadbackTries ||
+                (check != c->saved[i] && (!pulse || check != (value | VaFsClear))))
+                return clock_fail(c, CapClkPostWrite, i, value, check, CapRegIo);
+        }
     }
     return 0;
 }
@@ -359,6 +391,7 @@ int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
 int nt01_cap_clock_off(Nt01CapClock *c)
 {
     if (!c) return CapRegInvalid;
+    c->restored = 0u;
     const Nt01CapClockIo *io = &c->io;
     for (unsigned i = Nt01CapClockRegs; i-- > 0u;) {
         const uint32_t bit = 1u << i;
@@ -366,17 +399,24 @@ int nt01_cap_clock_off(Nt01CapClock *c)
         const unsigned macro = cap_clock_regs[i].macro;
         const uint32_t off = cap_clock_regs[i].offset, mask = cap_clock_regs[i].mask;
         uint32_t check;
-        if (io->read(io->ctx, macro, off, &check)) return CapRegRestore;
+        if (io->read(io->ctx, macro, off, &check))
+            return clock_fail(c, CapClkRestoreRead, i, c->saved[i], UINT32_MAX, CapRegRestore);
         const uint32_t value = (check & ~mask) | (c->saved[i] & mask);
-        if (value != check && io->write(io->ctx, macro, off, value)) return CapRegRestore;
-        if (io->read(io->ctx, macro, off, &check) || check != c->saved[i]) return CapRegRestore;
+        if (value != check && io->write(io->ctx, macro, off, value))
+            return clock_fail(c, CapClkRestoreWrite, i, value, UINT32_MAX, CapRegRestore);
+        if (io->read(io->ctx, macro, off, &check))
+            return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], UINT32_MAX, CapRegRestore);
+        if (check != c->saved[i])
+            return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], check, CapRegRestore);
         c->attempted &= ~bit;
     }
     if (c->snapshot) {
         for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
             uint32_t check;
-            if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &check) ||
-                check != c->saved[i]) return CapRegRestore;
+            if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &check))
+                return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], UINT32_MAX, CapRegRestore);
+            if (check != c->saved[i])
+                return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], check, CapRegRestore);
         }
     }
     c->restored = c->snapshot;

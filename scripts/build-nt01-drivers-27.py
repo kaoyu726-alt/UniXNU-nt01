@@ -665,6 +665,7 @@ static int nt01BlitScaledRotated(volatile void *dst,uint64_t dstLength,uint64_t 
         '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
         '            directToBoot();\n'
         '            noteScanTaken(request,&scanBlank);\n'
+        '            shadowValid=false;\n'
         '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
         '                bootMapping->getLength(),blank.v_rowBytes,uint32_t(blank.v_width),uint32_t(blank.v_height),0xff000000U)) {',
         'kickOnce blank swap',

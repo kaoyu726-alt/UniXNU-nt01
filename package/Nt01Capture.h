@@ -29,9 +29,21 @@ enum {
     CapLinkLost = -8, CapFault = -9, CapDmaError = -10, CapCadence = -11, CapClockError = -12
 };
 
+enum {
+    CapClkNone, CapClkSnapshotRead, CapClkBusy, CapClkPreWrite, CapClkWrite,
+    CapClkPostWrite, CapClkRestoreRead, CapClkRestoreWrite, CapClkRestoreVerify
+};
+
+typedef struct {
+    /* First register failure in this run, preserved across rollback.
+     * idx is zero-based; macro 0 = VA, 1 = TX; unavailable words are UINT32_MAX. */
+    uint32_t phase, idx, macro, off, saved, exp, got;
+} Nt01CapClockFailure;
+
 typedef struct {
     uint32_t restored, held, pending;
     int rc;
+    Nt01CapClockFailure failure;
 } Nt01CapClockReport;
 
 typedef struct {
@@ -80,6 +92,7 @@ typedef struct {
 typedef struct {
     Nt01CapClockIo io;
     uint32_t saved[Nt01CapClockRegs], attempted, snapshot, restored;
+    Nt01CapClockFailure failure;
 } Nt01CapClock;
 
 /* The owner must hold all three PRM votes and have exclusive clock access.

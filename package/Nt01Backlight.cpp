@@ -60,6 +60,8 @@ struct Window {
 IOLock *gHwLock;
 uint8_t gSavedDevCtrl = 0x85u;
 bool gDevCtrlKnown = false;
+Nt01Lp8556ShadowRegs gBootShadow = NT01_LP8556_BOOT_SHADOW;
+uint32_t gWakeRestoreCount = 0u;
 uint32_t gAwakeLevel = NT01_LP8556_MAX_12BIT;
 bool gPanelBlanked = false;
 volatile uint32_t gBacklightPhysOff = 0u;
@@ -157,8 +159,21 @@ bool busTransfer(PolledBus &bus, uint8_t regAddr, uint8_t &val, bool isWrite) {
     return true;
 }
 
-// Vote SM8650 QUPv3 I2C HUB SE8 clocks, poll CBCRs unhalted, check GPIO 206/207 mux,
-// run a polled LP8556 read or write, then release only newly added clock votes.
+// DisplayDxe configuration order; CFG3 preserves the live boot value.
+// LED_EN is deliberately separate: restore it after DEV_CTRL enables the chip.
+constexpr struct {
+    uint8_t addr;
+    uint8_t Nt01Lp8556ShadowRegs::*value;
+} kWakeCfg[] = {
+    {NT01_LP8556_REG_EPROM_CFG9E, &Nt01Lp8556ShadowRegs::cfg9e},
+    {NT01_LP8556_REG_EPROM_CFG9, &Nt01Lp8556ShadowRegs::cfg9},
+    {NT01_LP8556_REG_EPROM_CFG0, &Nt01Lp8556ShadowRegs::cfg0},
+    {NT01_LP8556_REG_EPROM_CFG1, &Nt01Lp8556ShadowRegs::cfg1},
+    {NT01_LP8556_REG_EPROM_CFG2, &Nt01Lp8556ShadowRegs::cfg2},
+    {NT01_LP8556_REG_EPROM_CFG3, &Nt01Lp8556ShadowRegs::cfg3},
+    {NT01_LP8556_REG_EPROM_CFG5, &Nt01Lp8556ShadowRegs::cfg5},
+};
+
 struct Lp8556DiagSnap {
     uint8_t brt;
     uint8_t ctrl;
@@ -169,9 +184,15 @@ struct Lp8556DiagSnap {
     uint8_t cfg3;
     uint8_t savedCtrl;
     uint8_t ctrlKnown;
+    uint8_t led, cfg9e, cfg2, cfg5, cfg9;
+    Nt01Lp8556ShadowRegs boot;
+    uint32_t restoreCount;
 };
 
-int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCtrl, Lp8556DiagSnap *outSnap = nullptr) {
+// Vote SE8 clocks and run one polled session under gHwLock, then release only
+// newly added clock votes.
+int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCtrl,
+                   Lp8556DiagSnap *outSnap = nullptr, bool forceRestore = false) {
     Window votes = {}, cbcrCommon = {}, cbcrSe = {}, pins = {}, se = {};
     if (!mapWindow(votes, NT01_GCC_BASE + 0x52000ULL, 0x1000ULL, true) ||
         !mapWindow(cbcrCommon, NT01_GCC_BASE + 0x23000ULL, 0x1000ULL, false) ||
@@ -271,7 +292,12 @@ int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCt
                             busTransfer(bus, NT01_LP8556_REG_ID, outSnap->id, false) &&
                             busTransfer(bus, NT01_LP8556_REG_EPROM_CFG0, outSnap->cfg0, false) &&
                             busTransfer(bus, NT01_LP8556_REG_EPROM_CFG1, outSnap->cfg1, false) &&
-                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG3, outSnap->cfg3, false)) {
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG3, outSnap->cfg3, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_LED_EN, outSnap->led, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG9E, outSnap->cfg9e, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG2, outSnap->cfg2, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG5, outSnap->cfg5, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG9, outSnap->cfg9, false)) {
                             rc = 0;
                         } else {
                             rc = -6;
@@ -282,6 +308,11 @@ int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCt
                             busTransfer(bus, NT01_LP8556_REG_DEV_CTRL, ctrl, false)) {
                             gSavedDevCtrl = ctrl;
                             gDevCtrlKnown = true;
+                            // busTransfer only updates the byte after a successful read.
+                            gBootShadow = NT01_LP8556_BOOT_SHADOW;
+                            for (const auto &reg : kWakeCfg)
+                                (void)busTransfer(bus, reg.addr, gBootShadow.*reg.value, false);
+                            (void)busTransfer(bus, NT01_LP8556_REG_LED_EN, gBootShadow.led_en, false);
                             if (outBrt) *outBrt = brt;
                             if (outCtrl) *outCtrl = ctrl;
                             rc = 0;
@@ -296,12 +327,26 @@ int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCt
                                 gDevCtrlKnown = true;
                             }
                         }
+                        const uint8_t prevCtrl = gSavedDevCtrl;
+                        const bool needWakeRestore = level > 0u &&
+                            (forceRestore || nt01_lp8556_needs_wake_restore(prevCtrl, level));
                         uint8_t brt8 = nt01_lp8556_level_to_8bit(level);
-                        uint8_t ctrl = nt01_lp8556_dev_ctrl_for_level(gSavedDevCtrl, level);
+                        uint8_t ctrl = nt01_lp8556_dev_ctrl_for_level(prevCtrl, level);
                         bool ok = false;
                         if (level == 0u) {
                             ok = busTransfer(bus, NT01_LP8556_REG_BRIGHTNESS, brt8, true) &&
                                  busTransfer(bus, NT01_LP8556_REG_DEV_CTRL, ctrl, true);
+                        } else if (needWakeRestore) {
+                            ok = true;
+                            for (const auto &reg : kWakeCfg) {
+                                uint8_t value = gBootShadow.*reg.value;
+                                if (!busTransfer(bus, reg.addr, value, true)) { ok = false; break; }
+                            }
+                            uint8_t led = gBootShadow.led_en;
+                            ok = ok && busTransfer(bus, NT01_LP8556_REG_BRIGHTNESS, brt8, true) &&
+                                 busTransfer(bus, NT01_LP8556_REG_DEV_CTRL, ctrl, true) &&
+                                 busTransfer(bus, NT01_LP8556_REG_LED_EN, led, true);
+                            if (ok) ++gWakeRestoreCount;
                         } else {
                             ok = busTransfer(bus, NT01_LP8556_REG_DEV_CTRL, ctrl, true) &&
                                  busTransfer(bus, NT01_LP8556_REG_BRIGHTNESS, brt8, true);
@@ -350,6 +395,8 @@ int lp8556ReadDiag(Lp8556DiagSnap *outSnap) {
     IOLockLock(gHwLock);
     outSnap->savedCtrl = gSavedDevCtrl;
     outSnap->ctrlKnown = gDevCtrlKnown ? 1u : 0u;
+    outSnap->boot = gBootShadow;
+    outSnap->restoreCount = gWakeRestoreCount;
     if (nt01_backlight_stats[0] < 2) {
         IOLockUnlock(gHwLock);
         return -19;
@@ -365,11 +412,12 @@ int gBacklightDiagSysctlRegistered;
 int backlightDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     Lp8556DiagSnap snap = {};
     const int rdrc = lp8556ReadDiag(&snap);
-    char buf[320];
+    char buf[384];
     snprintf(buf, sizeof(buf),
              "st=%d rc=%d rdrc=%d reg=%02x/%02x/%02x/%02x cfg=%02x/%02x/%02x "
              "init=%04x saved=%02x/%u lvl=%d/%u blk=%u/%u/%u slp=%u/%u "
-             "req=%d off=%d wake=%d ok=%d err=%d lerr=%x",
+             "req=%d off=%d wake=%d ok=%d err=%d lerr=%x "
+             "led=%02x ext=%02x/%02x/%02x/%02x boot=%02x/%02x/%02x/%02x/%02x rst=%u",
              static_cast<int>(nt01_backlight_stats[0]),
              static_cast<int>(nt01_backlight_stats[11]),
              rdrc,
@@ -395,7 +443,13 @@ int backlightDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
              static_cast<int>(nt01_backlight_stats[9]),
              static_cast<int>(nt01_backlight_stats[8]),
              static_cast<int>(nt01_backlight_stats[5]),
-             static_cast<unsigned>(nt01_backlight_stats[6]));
+             static_cast<unsigned>(nt01_backlight_stats[6]),
+             static_cast<unsigned>(snap.led),
+             static_cast<unsigned>(snap.cfg9e), static_cast<unsigned>(snap.cfg2),
+             static_cast<unsigned>(snap.cfg5), static_cast<unsigned>(snap.cfg9),
+             static_cast<unsigned>(snap.boot.cfg9e), static_cast<unsigned>(snap.boot.cfg2),
+             static_cast<unsigned>(snap.boot.cfg5), static_cast<unsigned>(snap.boot.cfg9),
+             static_cast<unsigned>(snap.boot.led_en), static_cast<unsigned>(snap.restoreCount));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -421,10 +475,10 @@ int lp8556ReadInitial(uint8_t *outBrt, uint8_t *outCtrl) {
     return rc;
 }
 
-int lp8556SetHardware(uint32_t level) {
+int lp8556SetHardware(uint32_t level, bool forceRestore = false) {
     if (!gHwLock) return -12;
     IOLockLock(gHwLock);
-    const int rc = lp8556LockedOp(true, level, nullptr, nullptr);
+    const int rc = lp8556LockedOp(true, level, nullptr, nullptr, nullptr, forceRestore);
     IOLockUnlock(gHwLock);
     return rc;
 }
@@ -469,7 +523,7 @@ class Nt01Backlight : public IOService {
         __atomic_store_n(&gWakeFramesRemaining, 0u, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&gBacklightPhysOff, 0u, __ATOMIC_ACQ_REL) != 0u) {
             const uint32_t awake = __atomic_load_n(&gAwakeLevel, __ATOMIC_ACQUIRE);
-            (void)lp8556SetHardware(awake ? awake : NT01_LP8556_MAX_12BIT);
+            (void)lp8556SetHardware(awake ? awake : NT01_LP8556_MAX_12BIT, true);
         }
     }
 

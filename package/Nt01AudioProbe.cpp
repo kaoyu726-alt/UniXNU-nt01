@@ -1053,6 +1053,7 @@ int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report)
         report->held = lease.held;
         report->pending = lease.pending.token;
         report->restored = gCapClock.restored;
+        report->failure = gCapClock.failure;
         if (rc < 0) report->rc = rc;
         return rc;
     };
@@ -2035,13 +2036,16 @@ int capDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
              "cleanup=%u/%08x ack=%08x held=%x blocked=%u handle=%08x "
              "sent=%u done=%u flight=%u max=%u bytes=%u ignored=%u cancelled=%u "
              "fsr=%08x elapsed_ms=%u span_ms=%u max_gap_ms=%u ign=%u/%u/%08x/%08x/%08x "
-             "clocked=%u clk_rc=%d clk_restored=%u clk_held=%u clk_pending=%08x",
+             "clocked=%u clk_rc=%d clk_restored=%u clk_held=%u clk_pending=%08x "
+             "clk_fail=%u/%u/%u/%04x/%08x/%08x/%08x",
              r.run, r.active, r.intf, r.stage, r.rc, r.failed_stage, r.dsp_status,
              r.cleanup_stage, r.cleanup_status, r.ack_mask, r.held, r.blocked, r.handle,
              r.sent, r.done, r.flight, r.high_water, r.last_bytes, r.ignored, r.cancelled,
              r.fsr, r.elapsed_ms, r.span_ms, r.max_gap_ms,
              r.ign_stage, r.ign_len, r.ign_src, r.ign_op, r.ign_w0,
-             r.clocked, r.clk.rc, r.clk.restored, r.clk.held, r.clk.pending);
+             r.clocked, r.clk.rc, r.clk.restored, r.clk.held, r.clk.pending,
+             r.clk.failure.phase, r.clk.failure.idx, r.clk.failure.macro, r.clk.failure.off,
+             r.clk.failure.saved, r.clk.failure.exp, r.clk.failure.got);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 

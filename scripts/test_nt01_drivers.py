@@ -186,6 +186,7 @@ class TestNt01Drivers(unittest.TestCase):
         text = (PKG / 'Nt01Lp8556.h').read_text(encoding='utf-8')
         self.assertIn('NT01_LP8556_REG_BRIGHTNESS   0x00u', text)
         self.assertIn('NT01_LP8556_REG_DEV_CTRL     0x01u', text)
+        self.assertRegex(text, r'#define NT01_LP8556_DEV_FAST\s+0x80u')
         self.assertIn('nt01_lp8556_level_to_8bit', text)
         self.assertIn('nt01_lp8556_dev_ctrl_for_level', text)
         self.assertNotIn('NT01_LP8556_REG_BRT_HIGH', text)
@@ -199,18 +200,47 @@ class TestNt01Drivers(unittest.TestCase):
 
         def dev_ctrl(saved: int, level: int) -> int:
             if level == 0:
-                return saved & ~0x01
+                return (saved | 0x80) & ~0x01
             if (saved & 0x04) == 0:
-                return (saved & ~0x07) | 0x07
-            return saved | 0x01
+                return ((saved | 0x80) & ~0x07) | 0x07
+            return saved | 0x81
 
         self.assertEqual(level_to_8bit(0), 0)
         self.assertEqual(level_to_8bit(1), 1)
         self.assertEqual(level_to_8bit(4095), 255)
         self.assertEqual(level_to_8bit(9999), 255)
+        self.assertEqual(dev_ctrl(0x01, 0), 0x80)
+        self.assertEqual(dev_ctrl(0x01, 2048), 0x87)
+        self.assertEqual(dev_ctrl(0x07, 0), 0x86)
+        self.assertEqual(dev_ctrl(0x86, 1638), 0x87)
         self.assertEqual(dev_ctrl(0x81, 0), 0x80)
         self.assertEqual(dev_ctrl(0x81, 2048), 0x87)
         self.assertEqual(dev_ctrl(0x85, 2048), 0x85)
+
+    def test_lp8556_wake_restore_and_gop_blank_invalidation(self) -> None:
+        source = (PKG / 'Nt01Backlight.cpp').read_text(encoding='utf-8')
+        hdr = (PKG / 'Nt01Lp8556.h').read_text(encoding='utf-8')
+        names = ('EPROM_CFG9E', 'EPROM_CFG9', 'EPROM_CFG0', 'EPROM_CFG1',
+                 'EPROM_CFG2', 'EPROM_CFG3', 'EPROM_CFG5', 'LED_EN')
+        for name, addr in zip(names, (0x9e, 0xa9, 0xa0, 0xa1, 0xa2, 0xa3, 0xa5, 0x16)):
+            self.assertRegex(hdr, rf'#define NT01_LP8556_REG_{name}\s+0x{addr:02x}u')
+        cfg = source.split('kWakeCfg[] = {', 1)[1].split('};', 1)[0]
+        self.assertEqual(re.findall(r'NT01_LP8556_REG_(\w+)', cfg), list(names[:-1]))
+        restore = source.split('} else if (needWakeRestore) {', 1)[1].split('} else {', 1)[0]
+        self.assertLess(restore.index('for (const auto &reg : kWakeCfg)'), restore.index('REG_BRIGHTNESS'))
+        self.assertEqual(re.findall(r'NT01_LP8556_REG_(\w+)', restore), ['BRIGHTNESS', 'DEV_CTRL', 'LED_EN'])
+        self.assertGreater(restore.index('if (ok) ++gWakeRestoreCount;'), restore.index('REG_LED_EN'))
+        self.assertIn('lp8556SetHardware(awake ? awake : NT01_LP8556_MAX_12BIT, true)', source)
+        self.assertIn('busTransfer(bus, reg.addr, gBootShadow.*reg.value, false)', source)
+        for field in ('led=', 'ext=', 'boot=', 'rst='):
+            self.assertIn(field, source)
+
+        builder = (SCRIPTS / 'build-nt01-drivers-27.py').read_text(encoding='utf-8')
+        end = builder.index("'kickOnce blank swap'")
+        blank = builder[builder.rindex('    replace_once(', 0, end):end]
+        note = blank.rindex('noteScanTaken(request,&scanBlank);')
+        self.assertLess(note, blank.index('shadowValid=false;', note))
+        self.assertLess(blank.index('shadowValid=false;', note), blank.index('native_legacy_fill_pixels', note))
 
     def test_test16_landscape_and_peripherals_wiring(self) -> None:
         w, h = 1800, 2880
@@ -818,6 +848,7 @@ class TestNt01Drivers(unittest.TestCase):
         clocks = src[src.index('Nt01PrmXferResult capturePrmEnqueue('):src.index('void updatePrmReport(')]
         self.assertIn('nt01_prm_step(', clocks)
         self.assertIn('clk_restored=%u', src)
+        self.assertIn('clk_fail=%u/%u/%u/%04x/%08x/%08x/%08x', src)
         self.assertLess(clocks.index('nt01_cap_clock_off('), clocks.index('nt01_prm_step('))
         for forbidden in ('IOLockSleep', 'runCommand(', 'IOSleep(', 'rpmh', 'va_swr_pa', 'lpi_pinctrl_pa'):
             self.assertNotIn(forbidden, clocks)
