@@ -31,7 +31,7 @@ typedef struct {
     int analog;
     unsigned bank, codec_writes, switches, fail_write, no_switch, drop_restore;
     unsigned bad_bank, bad_switch, restore_step, drop_master;
-    unsigned bad_read, reset_wait, restore_resets, stuck_clock;
+    unsigned bad_read, reset_wait, restore_resets, stuck_clock, hctrl_no_echo, drop_bank_write;
     uint8_t frame_write[2];
     uint32_t reply, regs[0x1300 / 4];
     uint8_t codec[0x3500], read_codec[0x3500];
@@ -135,7 +135,7 @@ static int mock_read(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t *val
                 return 0;
             }
             if (m->analog && off < sizeof(m->regs) && nt01_swr_amic1_allows(w, off, 0)) {
-                *val = m->regs[off / 4u];
+                *val = off == 0x1274u && m->hctrl_no_echo ? 0u : m->regs[off / 4u];
                 return 0;
             }
             return -1;
@@ -256,7 +256,15 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
             return 0;
         default:
             if (m->analog && off < sizeof(m->regs) && nt01_swr_amic1_allows(w, off, 1)) {
+                if (off == m->drop_bank_write) {
+                    m->drop_bank_write = 0;
+                    return 0;
+                }
                 m->regs[off / 4u] = val;
+                if (off == m->fail_write) {
+                    m->fail_write = 0;
+                    return -1;
+                }
                 return 0;
             }
             return -1;
@@ -318,6 +326,7 @@ static MockBus amic_bus(void)
 {
     MockBus m = measured_bus();
     m.analog = 1;
+    m.comp_params = 0x03b84081u; /* live v2.1 VA/TX: 1 DOUT + 4 DIN */
     m.mcp_frame = 0x08u;  /* pre-cold state, separate from frame0 after startup */
     m.cmd_fifo_cfg = 7u;
     m.mcp_cfg = 0x1234u;
@@ -334,8 +343,9 @@ static void test_amic1(void)
     assert(!nt01_swr_amic1_allows(Nt01SwrColdMaster, 0x1324u, 1));
     assert(!nt01_swr_amic1_allows(Nt01SwrColdLpi, 0x3000u, 1));
     enum { Ok, BadId, PartialWrite, BankTimeout, CodecRestore, BankMismatch, InactiveBusy,
-           MasterRestore, StartBank1, SlaveBankTimeout, ClockStuck };
-    for (unsigned scenario = Ok; scenario <= ClockStuck; ++scenario) {
+           MasterRestore, StartBank1, SlaveBankTimeout, ClockStuck, LiveHctrl,
+           HctrlMismatch, HctrlIoFailure, SampleMsbMismatch, FrameMismatch };
+    for (unsigned scenario = Ok; scenario <= FrameMismatch; ++scenario) {
         MockBus m = amic_bus();
         if (scenario == BadId) m.codec[0x55] = 1;
         if (scenario == PartialWrite) m.fail_write = 0x3022; /* possibly-executed bias write */
@@ -344,15 +354,28 @@ static void test_amic1(void)
         if (scenario == BankMismatch || scenario == MasterRestore) m.bad_bank = 1;
         if (scenario == InactiveBusy) m.codec[0x130] = 3;
         if (scenario == MasterRestore) m.drop_master = 1;
-        if (scenario == StartBank1) { m.bank = 1; m.regs[0x105c / 4] = 0x0fu; }
+        if (scenario == StartBank1) { m.bank = 1; m.regs[0x105c / 4] = 0x0103010bu; }
         if (scenario == SlaveBankTimeout) m.bad_switch = 1;
         if (scenario == ClockStuck) m.stuck_clock = 1;
         if (scenario == Ok) m.regs[0x1268 / 4] = 0x100u; /* reset must not lose other bits */
+        if (scenario >= LiveHctrl) {
+            m.hctrl_no_echo = scenario != HctrlMismatch;
+            m.regs[0x127c / 4] = 0x12340001u; /* exercise clearing SI MSB, preserving other bits */
+            m.regs[0x105c / 4] = 0x80000000u; /* preserve bits outside frame mask */
+        }
+        if (scenario == HctrlMismatch) {
+            m.regs[0x1274 / 4] = 0x20u;
+            m.drop_bank_write = 0x1274u;
+        }
+        if (scenario == HctrlIoFailure) m.fail_write = 0x1274u;
+        if (scenario == SampleMsbMismatch) m.drop_bank_write = 0x127cu;
+        if (scenario == FrameMismatch) m.drop_bank_write = 0x105cu;
         const MockBus before = m;
         const Nt01SwrColdIo io = {&m, mock_read, mock_write, mock_delay, mock_sleep};
         Nt01SwrAmic1 mic = {0};
         const int rc = nt01_swr_amic1_on(&io, &mic);
-        if (scenario == Ok || scenario == CodecRestore || scenario == StartBank1 || scenario == ClockStuck) {
+        if (scenario == Ok || scenario == CodecRestore || scenario == StartBank1 ||
+            scenario == ClockStuck || scenario == LiveHctrl) {
             assert(!rc && mic.stage == 5 && !mic.restored && m.bank != before.bank && m.switches == 1);
         } else {
             assert(rc < 0);
@@ -362,6 +385,19 @@ static void test_amic1(void)
             assert(m.codec[0x3405] == 0x10 && m.codec[0x130] == 1 && m.codec[0x138] == 1);
             assert(m.regs[0x1264 / 4] == 0x01000001 && m.regs[0x1268 / 4] == (before.regs[0x1268 / 4] | 1u));
             assert(m.regs[0x105c / 4] == 0x2010f);
+        }
+        if (scenario == LiveHctrl) {
+            assert(!mic.fault.sub && m.regs[0x1274 / 4] == 0xf0u);
+            assert(m.regs[0x127c / 4] == 0x12340000u && m.regs[0x105c / 4] == 0x8002010fu);
+        }
+        if (scenario >= HctrlMismatch) {
+            const uint32_t regs[] = {0x1274, 0x1274, 0x127c, 0x105c};
+            const uint32_t exp[] = {0xf0, 0xf0, 0x12340000, 0x8002010f};
+            const uint32_t got[] = {0x20, 0, 0x12340001, 0x80000000};
+            const unsigned i = scenario - HctrlMismatch;
+            assert(mic.stage == 3 && !m.switches && mic.fault.reg == regs[i]);
+            assert(mic.fault.sub == (scenario == HctrlIoFailure ? 0x24 : 4) &&
+                   mic.fault.exp == exp[i] && mic.fault.got == got[i]);
         }
         if (scenario == BadId || scenario == BankMismatch || scenario == InactiveBusy || scenario == MasterRestore)
             assert(!m.codec_writes && !m.switches);
@@ -571,7 +607,7 @@ int main(void)
 
     test_fifo();
     test_amic1();
-    puts("PASS AMIC1 SoundWire: 11 cases (write-only frames, both bank status bits, delayed reset and exact rollback)");
+    puts("PASS AMIC1 SoundWire: 16 cases (v2.1 HCTRL zero echo, SI/frame checks, both bank bits and rollback)");
     printf("PASS test_nt01_swr_cold_c (cold enumeration, SCP FIFO, faults and rollback)\n");
     return 0;
 }

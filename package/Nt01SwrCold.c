@@ -500,7 +500,7 @@ Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdRepo
 }
 
 enum { MicBiasCharge = 0, MicBias = 8, MicHpf = 10, MicRate = 12, MicHostDiv = 14,
-       MicSlaveCh = 18, MicMasterCh = 19, MicFrame = Nt01SwrAmicRegs - 1u,
+       MicSlaveCh = 18, MicMasterCh = 19, MicMasterHctrl = 21, MicFrame = Nt01SwrAmicRegs - 1u,
        MicScpStatus = 0x0044, MicScpFrame = 0x0060,
        MicMasterBankMask = 1u, MicScpBankShift = 6u, MicScpBankMask = 1u << MicScpBankShift,
        MicFrameConfig = 0x0002010fu };
@@ -605,8 +605,11 @@ static int mic_access(ColdCtx *c, Nt01SwrAmic1 *m, unsigned i, unsigned bank, in
 static int mic_write(ColdCtx *c, Nt01SwrAmic1 *m, unsigned i, unsigned bank, uint32_t want)
 {
     uint32_t got = want;
-    return mic_access(c, m, i, bank, 1, &got) || mic_access(c, m, i, bank, 0, &got) ||
-           check(c, amic_regs[i].master ? Nt01SwrColdMaster + 1u : FaultCodec, mic_reg(i, bank), want, got);
+    if (mic_access(c, m, i, bank, 1, &got) || mic_access(c, m, i, bank, 0, &got)) return -1;
+    /* v2.1 CI 53315073583: DP2 B1 HCTRL returns zero for the vendor's default window. */
+    if (i == MicMasterHctrl && bank == 1u && want == amic_regs[i].value && !got && !m->saved[i])
+        return 0;
+    return check(c, amic_regs[i].master ? Nt01SwrColdMaster + 1u : FaultCodec, mic_reg(i, bank), want, got);
 }
 
 /* COMP_SW_RESET can also reset the snapshotted banked master configuration. */
