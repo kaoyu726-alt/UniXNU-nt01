@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* AudioReach / APM GPR packet builders for NT01 audio. The capture transport is dormant.
+/* AudioReach / APM GPR packet builders for NT01 audio. Capture runs only in an opt-in transport test.
  * Topology: GLINK "adsp_apps" (24-byte GPR header, APPS=3 -> ADSP=2, src_port=0x2001):
  *   SG_SPEAKER (0x4005): TDM_SINK (0x0700100E, iid 0x6051) on LPAIF_MAIN(0) TDM_PRIMARY(0),
  *     4 slots x 32-bit @ 48 kHz, slot_mask=0x0f, internal sync, MSB-aligned samples.
@@ -20,6 +20,7 @@ extern "C" {
 #define NT01_GPR_DOMAIN_APPS      3u
 #define NT01_AR_PORT              0x2001u  /* our GPR src_port */
 
+#define NT01_AR_CAPTURE_PORT      0x2003u  /* independent from playback and PRM */
 #define NT01_AR_APM_IID           1u
 #define NT01_AR_PRM_IID           2u
 #define NT01_AR_OP_GRAPH_OPEN     0x01001000u
@@ -75,7 +76,7 @@ extern "C" {
 #define NT01_AR_CAPTURE_PERIOD_BYTES ((NT01_AR_RATE / 100u) * NT01_AR_CAPTURE_CHANNELS * (NT01_AR_CAPTURE_BITS / 8u))
 
 /* An explicit DMA request, recorded by the caller only for a buffer it owns.
- * A future capture actor must use memory distinct from playback and a fresh
+ * The capture actor must use memory distinct from playback and a fresh
  * nonzero token for each in-flight read, including across stop/start. */
 typedef struct {
     uint64_t address;

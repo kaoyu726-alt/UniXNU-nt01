@@ -14,16 +14,17 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include <string.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/task.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
-#include <string.h>
 #include "Nt01Hardware.h"
 #include "Nt01GeniI2c.h"
 #include "Nt01Aw882xx.h"
 #include "Nt01AudioReach.h"
+#include "Nt01Capture.h"
 #include "Nt01Adsp.h"
 #include "Nt01LpassPrm.h"
 #include "Nt01SwrPassive.h"
@@ -117,6 +118,8 @@ struct AudioState {
     // SMMU + DMA arena.
     IOBufferMemoryDescriptor *tablesDesc, *dmaDesc;
     uint8_t *dmaVa;
+    IOBufferMemoryDescriptor *captureDesc;
+    uint8_t *captureVa;
     uint32_t smmuOk, smmuBank, smmuPages, smmuMask, smmuSlots[3], smmuStageErr;
     uint64_t dspAddr;
 
@@ -186,6 +189,7 @@ PrmDiagnostic gPrm;
 struct sysctl_oid gPrmTestOid, gPrmDiagOid, gSwrTestOid, gSwrDiagOid, gSwrColdTestOid, gSwrColdDiagOid;
 enum : uint32_t {
     kDiagClocks = 1u, kDiagRelease = 2u, kDiagSwr = 3u, kDiagInProgress = 4u, kDiagSwrCold = 5u, kDiagSwrId = 6u,
+    kDiagCapture3 = 7u, kDiagCapture4 = 8u,
 };
 struct PassiveSwrReport {
     uint32_t run, scanned;
@@ -516,6 +520,56 @@ bool routeStream(volatile uint32_t *smmu, unsigned slot, unsigned bank, uint16_t
            rd32(smmu, 0xc00u + 4u * slot) == bank;
 }
 
+// Reserve a separate, cached descriptor in the unused part of the same L3 table.
+// Failure here leaves the original playback PTEs intact and disables only the test.
+static_assert(NT01_CAP_BASE == ((kAudioIova | (1ULL << 32u)) + kDmaBytes) &&
+              kDmaBytes + NT01_CAP_BYTES <= (1u << 21u) && !(kAudioIova & 0x1fffffu),
+              "two disjoint arenas must fit one aligned L3");
+static_assert(NT01_AR_CAPTURE_PORT != kPrmPort && NT01_AR_CAPTURE_PORT != NT01_AR_PORT,
+              "three independent reply ports");
+
+void syncCaptureLines(uint8_t *base, uint32_t bytes) {
+    // Same VA-based PoC clean+invalidate as Nt01AdspProbe: no physical-address
+    // cache API on a discontiguous IOBuffer. Slots own their whole cache lines.
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16u) & 15u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(base) + bytes;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uintptr_t at = reinterpret_cast<uintptr_t>(base) & ~(line - 1u); at < end; at += line)
+        __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool mapCaptureArena(uint64_t *l3, uint64_t limit, IOOptionBits opts) {
+    constexpr unsigned kFirst = kDmaBytes / 4096u;
+    constexpr unsigned kCount = NT01_CAP_BYTES / 4096u;
+    if (!g.captureDesc) {
+        auto *d = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, NT01_CAP_BYTES, NT01_CAP_STRIDE);
+        if (!d) return false;
+        if (d->prepare() != kIOReturnSuccess) { d->release(); return false; }
+        g.captureDesc = d;
+    }
+    auto *base = static_cast<uint8_t *>(g.captureDesc->getBytesNoCopy());
+    if (!base) return false;
+    uint64_t pages[kCount];
+    for (unsigned i = 0; i < kCount; ++i) {
+        IOByteCount len = 0;
+        const uint64_t pa = g.captureDesc->getPhysicalSegment(i * 4096u, &len, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095u) || len < 4096u || pa > limit - 4096u || l3[kFirst + i]) return false;
+        for (unsigned j = 0; j < kFirst; ++j)
+            if ((l3[j] & 0x0000fffffffff000ULL) == pa) return false;
+        for (unsigned j = 0; j < i; ++j) if (pages[j] == pa) return false;
+        pages[i] = pa;
+    }
+    bzero(base, NT01_CAP_BYTES);
+    syncCaptureLines(base, NT01_CAP_BYTES);
+    for (unsigned i = 0; i < kCount; ++i)
+        l3[kFirst + i] = pages[i] | (3ULL << 53u) | (1ULL << 10u) | (1ULL << 6u) | 3ULL;
+    g.captureVa = base;
+    return true;
+}
+
 bool setupSmmu() {
     if (g.smmuOk) return true;
     if (!mapMmio(g.smmu, NT01_APPS_SMMU_BASE, NT01_APPS_SMMU_SIZE)) {
@@ -630,6 +684,8 @@ bool setupSmmu() {
     }
     g.dmaVa = static_cast<uint8_t *>(g.dmaDesc->getBytesNoCopy());
     memset(g.dmaVa, 0, kDmaBytes);
+    g.captureVa = nullptr;
+    (void)mapCaptureArena(l3, paLimit, opts);
     cleanDcache(words, 3u * 4096u);
     cleanDcache(g.dmaVa, kDmaBytes);
 
@@ -721,6 +777,63 @@ void onGlinkReceive(void *, const uint8_t *data, uint32_t length) {
     IOLockUnlock(g.stateLock);
 }
 
+// The GLINK callback only enqueues. Both message drains route port 0x2003
+// before the speaker's permissive WRITE_DONE/token matching. No waits here.
+Nt01Capture gCapture;
+Nt01CapReport gCapPublished;
+struct sysctl_oid gCapTestOid, gCapDiagOid;
+
+uint32_t captureFsr() {
+    if (!g.smmuOk || !g.smmu.va) return UINT32_MAX;
+    return rd32(g.smmu.va, (g.smmuPages + g.smmuBank) * 4096u + kCbFsr);
+}
+
+int captureSend(void *, const uint8_t *p, uint32_t n, uint64_t epoch, uint32_t timeout) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+    return nt01_adsp_send_until(g.chan, p, n, epoch, deadline);
+}
+
+int captureSync(void *, uint32_t slot, uint32_t bytes, int forCpu) {
+    if (!g.captureVa || slot >= NT01_CAP_SLOTS || bytes != NT01_AR_CAPTURE_PERIOD_BYTES ||
+        nt01_adsp_channel_epoch(g.chan) != gCapture.epoch || (captureFsr() & kSmmuFaults)) return -1;
+    auto *base = g.captureVa + slot * NT01_CAP_STRIDE;
+    if (!forCpu) bzero(base, bytes);
+    syncCaptureLines(base, bytes);
+    // Phase 2 verifies transport only, never copy or publish PCM.
+    if (forCpu) {
+        bzero(base, bytes);
+        syncCaptureLines(base, bytes);
+    }
+    return 0;
+}
+
+bool captureReply(const RxMsg &m) {
+    if (m.length < NT01_GPR_HEADER_BYTES || m.data[12] != (NT01_AR_CAPTURE_PORT & 255u) ||
+        m.data[13] != (NT01_AR_CAPTURE_PORT >> 8u)) return false;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(m.host, &ns);
+    return nt01_cap_receive(&gCapture, m.data, m.length, ns / 1000000ULL,
+                            nt01_adsp_channel_epoch(g.chan)) != 0;
+}
+
+// Called from the diagnostic arbiter on every active tick. Never run a PRM
+// probe concurrently, and let playback run on the very same worker iteration.
+void stepCapture(uint32_t request, bool ready, bool idle, uint64_t epoch) {
+    if (!gCapture.report.active) {
+        const Nt01CapIo io = {nullptr, captureSend, captureSync};
+        const bool usable = ready && idle && g.smmuOk && g.captureVa && g.graphsOpen &&
+            !gPrm.lease.pending.token && !gPrm.lease.held && !g.smmuStageErr;
+        nt01_cap_begin(&gCapture, &io, nowMs(), epoch, request == kDiagCapture3 ? 3u : 4u,
+                       g.handle, usable);
+    }
+    nt01_cap_tick(&gCapture, nowMs(), epoch, captureFsr(), !idle || !ready);
+    IOLockLock(g.stateLock);
+    gCapPublished = gCapture.report;
+    IOLockUnlock(g.stateLock);
+    if (!gCapture.report.active) __atomic_store_n(&gPrm.command, 0u, __ATOMIC_RELEASE);
+}
+
 void onWriteDone(const Nt01ArAnswer &a, uint64_t host) {
     int foundSlot = -1;
     if (a.address >= g.dspAddr && a.address < g.dspAddr + kDmaBytes) {
@@ -776,6 +889,7 @@ void drainRxNow() {
         }
         IOLockUnlock(g.stateLock);
         if (!have) break;
+        if (captureReply(local)) continue;
         Nt01ArAnswer a;
         const int kind = nt01_ar_parse(local.data, local.length, &a);
         if (kind != Nt01ArBad) handleParsedAnswer(kind, a, local.host, false);
@@ -818,6 +932,7 @@ bool runCommand(uint32_t len, const uint8_t *packet, uint32_t opcode, uint32_t t
             continue;
         }
 
+        if (captureReply(local)) continue;
         Nt01ArAnswer a;
         const int kind = nt01_ar_parse(local.data, local.length, &a);
         if (kind == Nt01ArBad) continue;
@@ -1027,6 +1142,11 @@ void stepPrmDiagnostic(uint32_t mode) {
         !__atomic_load_n(&g.wantOutput, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g.toneSel, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g.wantReprobe, __ATOMIC_ACQUIRE);
+    if (requested == kDiagCapture3 || requested == kDiagCapture4) {
+        drainRxNow();
+        stepCapture(requested, ready, idle, epoch);
+        return;
+    }
     if (requested) {
         __atomic_store_n(&gPrm.command, kDiagInProgress, __ATOMIC_RELEASE);
         const bool survey = requested == kDiagSwr;
@@ -1643,6 +1763,7 @@ void audioWorker(void *, wait_result_t) {
         if (g.running && g.inFlight < kInFlight) sleepMs = 1u;
         else if (g.running) sleepMs = 4u;
         else if (tone || want || __atomic_load_n(&g.wantReprobe, __ATOMIC_RELAXED)) sleepMs = 10u;
+        if (gCapture.report.active) sleepMs = 1u;
         sleepSliceMs(sleepMs);
     }
 }
@@ -1800,6 +1921,39 @@ int queueDiagnostic(uint32_t command) {
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
     wakeWorker();
     return 0;
+}
+
+int capTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = 0;
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr || !val) return err;
+    if (val != 3 && val != 4) return EINVAL;
+    if (!g.stateLock) return ENXIO;
+    IOLockLock(g.stateLock);
+    const bool blocked = gCapPublished.blocked != 0u;
+    IOLockUnlock(g.stateLock);
+    if (blocked) return EIO;
+    return queueDiagnostic(val == 3 ? kDiagCapture3 : kDiagCapture4);
+}
+
+int capDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    Nt01CapReport r{};
+    if (g.stateLock) {
+        IOLockLock(g.stateLock);
+        r = gCapPublished;
+        IOLockUnlock(g.stateLock);
+    }
+    char buf[640];
+    snprintf(buf, sizeof(buf),
+             "scope=cap-dma run=%u active=%u intf=%u stage=%u rc=%d fail=%u dsp=%08x "
+             "cleanup=%u/%08x ack=%08x held=%x blocked=%u handle=%08x "
+             "sent=%u done=%u flight=%u max=%u bytes=%u ignored=%u cancelled=%u "
+             "fsr=%08x elapsed_ms=%u span_ms=%u max_gap_ms=%u",
+             r.run, r.active, r.intf, r.stage, r.rc, r.failed_stage, r.dsp_status,
+             r.cleanup_stage, r.cleanup_status, r.ack_mask, r.held, r.blocked, r.handle,
+             r.sent, r.done, r.flight, r.high_water, r.last_bytes, r.ignored, r.cancelled,
+             r.fsr, r.elapsed_ms, r.span_ms, r.max_gap_ms);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
 int lpassTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
@@ -1966,6 +2120,10 @@ void registerAudioSysctls() {
     gReprobeOid.oid_descr = "Write 1 to re-run AW882xx read-only probe / ACF init asynchronously";
     gReprobeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gReprobeOid);
+    registerLpassSysctl(gCapTestOid, "nt01_cap_test", "One-shot RXTX DMA, write interface index 4 or 3",
+                      CTLTYPE_INT | CTLFLAG_RW, "I", capTestSysctl);
+    registerLpassSysctl(gCapDiagOid, "nt01_cap_diag", "Capture transport, no analog input or user PCM",
+                      CTLTYPE_STRING | CTLFLAG_RD, "A", capDiagSysctl);
     registerLpassSysctl(gPrmTestOid, "nt01_lpass_probe", "LPASS: 1 vote then release, 2 retry known cleanup",
                       CTLTYPE_INT | CTLFLAG_RW, "I", lpassTestSysctl);
     registerLpassSysctl(gPrmDiagOid, "nt01_lpass_diag", "LPASS PRM diagnostic vote results",

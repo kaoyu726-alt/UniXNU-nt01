@@ -232,7 +232,7 @@ static void assertGprHeader(const uint8_t *b, uint32_t len, uint32_t dstPort, ui
     assert((w0 & 0xffu) == 0x60u);  /* version=0, header_words=6 */
     assert((w0 >> 8u) == len);
     assert(b[4] == 2u && b[5] == 3u);  /* dst=ADSP(2), src=APPS(3) */
-    assert(le32(b + 8u) == NT01_AR_PORT);
+    assert(le32(b + 8u) == (opcode == NT01_AR_OP_READ ? 0x2003u : NT01_AR_PORT));
     assert(le32(b + 12u) == dstPort);
     assert(le32(b + 20u) == opcode);
 }
@@ -474,7 +474,7 @@ static uint32_t captureReply(uint8_t *b, int offset_field) {
     put32(b, (6u << 4u) | (n << 8u));
     put32(b + 4u, 3u | (2u << 8u));
     put32(b + 8u, 0x6024u);
-    put32(b + 12u, 0x2001u);
+    put32(b + 12u, 0x2003u);
     put32(b + 16u, 42u);
     put32(b + 20u, 0x05001005u);
     uint8_t *d = b + header;
@@ -542,6 +542,8 @@ static void testCaptureRepliesAndPcm(void) {
         put32(b + 12u, 0x2002u);
         assert(!nt01_ar_parse_capture_done(b, n, &done));
         put32(b + 12u, 0x2001u);
+        assert(!nt01_ar_parse_capture_done(b, n, &done));
+        put32(b + 12u, 0x2003u);
         put32(b + 4u, 2u | (3u << 8u));
         assert(!nt01_ar_parse_capture_done(b, n, &done));
         put32(b + 4u, 3u | (2u << 8u));

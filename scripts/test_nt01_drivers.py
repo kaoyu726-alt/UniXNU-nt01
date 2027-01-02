@@ -799,6 +799,25 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn('return val == 1 ? queueDiagnostic(kDiagSwr) : EINVAL;', audio)
         self.assertIn('"nt01_swr_diag", "Read-only VA SoundWire census and gate status"', audio)
 
+    def test_capture_is_opt_in_separate_and_nonblocking(self):
+        src = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        for name in ('nt01_cap_test', 'nt01_cap_diag'):
+            self.assertIn('"' + name + '"', src)
+        self.assertIn('if (val != 3 && val != 4) return EINVAL;', src)
+        self.assertNotIn('CTLFLAG_ANYBODY', src)
+        self.assertIn('NT01_CAP_BASE == ((kAudioIova | (1ULL << 32u)) + kDmaBytes)', src)
+        self.assertIn('g.captureDesc->getPhysicalSegment', src)
+        self.assertEqual(src.count('if (captureReply(local)) continue;'), 2)
+        actor = src[src.index('int captureSend('):src.index('void onWriteDone(')]
+        self.assertIn('nt01_adsp_send_until(', actor)
+        self.assertIn('syncCaptureLines(base, bytes)', actor)
+        self.assertIn('!gPrm.lease.pending.token && !gPrm.lease.held', actor)
+        self.assertIn('g.smmuOk && g.captureVa && g.graphsOpen', actor)
+        for forbidden in ('runCommand(', 'IOSleep(', 'g.inRing', 'g.dmaVa', 'rpmh', 'nt01_swr_'):
+            self.assertNotIn(forbidden, actor)
+        self.assertIn('dc civac, %0', src)
+        self.assertIn('if (gCapture.report.active) sleepMs = 1u;', src)
+
     def test_swr_cold_probe_is_opt_in_and_reversible(self):
         audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
         cold_fn = audio[audio.index('void runSwrCold('):audio.index('void stepPrmDiagnostic(')]

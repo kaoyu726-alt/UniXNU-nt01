@@ -466,6 +466,7 @@ uint32_t nt01_ar_read_capture(uint8_t *out, uint32_t capacity, const Nt01ArCaptu
     if (!capture_request_valid(read)) return 0u;
     Nt01W w;
     begin(&w, out, capacity, NT01_AR_IID_CAP_SHMEM, read->token, NT01_AR_OP_READ);
+    set32(&w, 8u, NT01_AR_CAPTURE_PORT);
     put32(&w, (uint32_t)read->address);
     put32(&w, (uint32_t)(read->address >> 32u));
     put32(&w, read->handle);
@@ -484,7 +485,7 @@ int nt01_ar_parse_capture_done(const uint8_t *in, uint32_t length, Nt01ArCapture
         (word >> 8u) != length || header_bytes > length) return 0;
     const uint32_t domains = le32(in + 4u) & 0xffffu;
     if (domains != (NT01_GPR_DOMAIN_APPS | (NT01_GPR_DOMAIN_ADSP << 8u)) ||
-        le32(in + 8u) != NT01_AR_IID_CAP_SHMEM || le32(in + 12u) != NT01_AR_PORT ||
+        le32(in + 8u) != NT01_AR_IID_CAP_SHMEM || le32(in + 12u) != NT01_AR_CAPTURE_PORT ||
         !le32(in + 16u) || le32(in + 20u) != NT01_AR_OP_READ_DONE) return 0;
 
     /* Open AudioReach SPF declares a 56-byte payload. Linux q6apm describes
@@ -537,6 +538,7 @@ int nt01_ar_parse(const uint8_t *in, uint32_t length, Nt01ArAnswer *a) {
     if (size < header_bytes || size > length || size > NT01_AR_MAX_PACKET) return Nt01ArBad;
 
     const uint32_t w1 = le32(in + 4u);
+    a->src_port = le32(in + 8u);
     a->dst_port = le32(in + 12u);
     a->token = le32(in + 16u);
     a->opcode = le32(in + 20u);
