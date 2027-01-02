@@ -21,7 +21,7 @@ static void fail(Nt01Capture *c, int rc, uint32_t status)
         r->dsp_status = status;
         r->failed_stage = r->stage;
     }
-    if (r->stage >= CapStopStream && !r->cleanup_stage) {
+    if (r->stage >= CapStopStream && r->stage <= CapUnmap && !r->cleanup_stage) {
         r->cleanup_stage = r->stage;
         r->cleanup_status = status;
     }
@@ -31,28 +31,34 @@ static void finish(Nt01Capture *c, uint64_t now)
 {
     Nt01CapReport *r = &c->report;
     if (r->held || c->pending || r->flight) r->blocked = 1u;
+    if (r->clocked && r->stage != CapClockOff) {
+        r->stage = CapClockOff;
+        return;
+    }
     r->elapsed_ms = (uint32_t)(now - c->start_ms);
     r->stage = CapFinish;
     r->active = 0u;
 }
 
 void nt01_cap_begin(Nt01Capture *c, const Nt01CapIo *io, uint64_t now, uint64_t epoch,
-                    uint32_t intf, uint32_t speaker_handle, int ready)
+                    uint32_t mode, uint32_t speaker_handle, int ready)
 {
     if (c->report.active || c->report.blocked) return;
     const uint32_t run = c->report.run + 1u, serial = c->serial;
     *c = (Nt01Capture){ .serial = serial, .start_ms = now, .epoch = epoch,
         .speaker_handle = speaker_handle };
     c->report.run = run;
-    c->report.intf = intf;
+    c->report.clocked = mode == 13u || mode == 14u;
+    c->report.intf = c->report.clocked ? mode - 10u : mode;
     if (!ready || !io || !io->send || !io->sync || !(epoch & 1u) ||
-        !speaker_handle || (intf != 3u && intf != 4u)) {
+        !speaker_handle || (c->report.intf != 3u && c->report.intf != 4u) ||
+        (c->report.clocked && !io->clock)) {
         c->report.rc = CapUnavailable;
         return;
     }
     c->io = *io;
     c->report.active = 1u;
-    c->report.stage = CapOpenMic;
+    c->report.stage = c->report.clocked ? CapClockOn : CapOpenMic;
 }
 
 /* Only advance the ownership flags following an ACK. If a command times out,
@@ -127,6 +133,22 @@ static uint32_t word(const uint8_t *p)
     return p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
 }
 
+/* The caller has checked the real buffer length and private destination port.
+ * Use the actual length, not the advertised size, when sampling a bogus packet. */
+static void ignore(Nt01CapReport *r, const uint8_t *p, uint32_t n)
+{
+    ++r->ignored;
+    if (!r->ign_len) {
+        const uint32_t header = ((word(p) >> 4u) & 0xfu) * 4u;
+        r->ign_stage = r->stage;
+        r->ign_len = n;
+        r->ign_src = word(p + 8u);
+        r->ign_op = word(p + 20u);
+        if (header >= NT01_GPR_HEADER_BYTES && n >= header + 4u)
+            r->ign_w0 = word(p + header);
+    }
+}
+
 static int send_packet(Nt01Capture *c, uint8_t *p, uint32_t n, uint32_t limit)
 {
     if (n < NT01_GPR_HEADER_BYTES || n > NT01_ADSP_MAX_MESSAGE) return -1;
@@ -164,6 +186,16 @@ void nt01_cap_tick(Nt01Capture *c, uint64_t now, uint64_t epoch, uint32_t fsr, i
     Nt01CapReport *r = &c->report;
     if (!r->active) return;
     r->fsr |= fsr;
+    if (r->stage == CapClockOff) {
+        const int rc = c->io.clock(c->io.ctx, c->epoch, 0, &r->clk);
+        if (rc > 0) return;
+        if (rc < 0) {
+            fail(c, CapClockError, 0u);
+            r->blocked = 1u;
+        }
+        finish(c, now);
+        return;
+    }
     if (epoch != c->epoch) {
         fail(c, CapLinkLost, 0u);
         r->blocked = 1u;
@@ -173,6 +205,18 @@ void nt01_cap_tick(Nt01Capture *c, uint64_t now, uint64_t epoch, uint32_t fsr, i
     if (fsr & FaultMask) {
         fail(c, CapFault, 0u);
         r->blocked = 1u;
+    }
+    if (r->stage == CapClockOn) {
+        if (yield_output) fail(c, CapInterrupted, 0u);
+        if (now - c->start_ms >= RunMs) fail(c, CapTimeout, 0u);
+        if (!r->rc) {
+            const int rc = c->io.clock(c->io.ctx, c->epoch, 1, &r->clk);
+            if (rc > 0) return;
+            if (rc == 0) { r->stage = CapOpenMic; return; }
+            fail(c, CapClockError, 0u);
+        }
+        finish(c, now);
+        return;
     }
     if (r->stage < CapStopStream) {
         if (yield_output) fail(c, CapInterrupted, 0u);
@@ -211,7 +255,7 @@ static void receive_read(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t 
     const uint32_t token = word(p + 16u);
     unsigned i = 0u;
     while (i < NT01_CAP_SLOTS && c->slots[i].token != token) ++i;
-    if (!token || i == NT01_CAP_SLOTS) { ++r->ignored; return; }
+    if (!token || i == NT01_CAP_SLOTS) { ignore(r, p, n); return; }
     Nt01ArCaptureDone d;
     if (!nt01_ar_parse_capture_done(p, n, &d)) {
         Nt01ArAnswer a;
@@ -244,7 +288,7 @@ int nt01_cap_receive(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t now,
     Nt01CapReport *r = &c->report;
     if (!r->active || epoch != c->epoch) return 1;
     if (n > NT01_AR_MAX_PACKET || word(p) >> 8u != n || now >= c->deadline_ms) {
-        ++r->ignored;
+        ignore(r, p, n);
         return 1;
     }
     if (r->stage == CapRead && !r->rc && word(p + 8u) == NT01_AR_IID_CAP_SHMEM) {
@@ -254,7 +298,7 @@ int nt01_cap_receive(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t now,
     Nt01ArAnswer a;
     const int kind = nt01_ar_parse(p, n, &a);
     if (!c->pending || a.src_port != NT01_AR_APM_IID || a.token != c->pending) {
-        ++r->ignored;
+        ignore(r, p, n);
         return 1;
     }
     if (kind == Nt01ArMapped && r->stage == CapMap)
@@ -262,6 +306,79 @@ int nt01_cap_receive(Nt01Capture *c, const uint8_t *p, uint32_t n, uint64_t now,
     else if (kind == Nt01ArBasicResult && a.result_opcode == c->opcode &&
              (a.status || r->stage != CapMap))
         command_end(c, a.status ? CapRejected : CapOk, a.status, 0u);
-    else ++r->ignored;
+    else ignore(r, p, n);
     return 1;
+}
+
+/* SM8650's upstream DT uses the SM8550 macro fallback (LPASS v11) and
+ * supplies TX fsgen from VA. Follow the VA fsgen and TX MCLK/DEC0 sequences
+ * of lpass-{va,tx}-macro.c without enabling SoundWire or an analog input.
+ * The AIF1 mixer is a software channel map; CODEC_DMA already selects bit 0.
+ * The 19.2 MHz PRM parent /2 gives the 9.6 MHz local TX setting (bit 0).
+ * No VA FS_CNT_BYPASS request exists for the SM8550 fallback. */
+static const struct {
+    uint32_t macro, offset, mask, value, busy;
+} cap_clock_regs[Nt01CapClockRegs] = {
+    {Nt01CapVa, 0x000u, 0x01u, 0x01u, 0x01u}, /* MCLK_CONTROL */
+    {Nt01CapVa, 0x004u, 0x03u, 0x01u, 0x03u}, /* FS_CNT_CONTROL, including CLR */
+    {Nt01CapVa, 0x080u, 0x02u, 0x02u, 0x02u}, /* TOP_CFG0: FS broadcast */
+    {Nt01CapTx, 0x090u, 0x01u, 0x01u, 0x00u}, /* FREQ_MCLK */
+    {Nt01CapTx, 0x000u, 0x01u, 0x01u, 0x01u}, /* MCLK_CONTROL */
+    {Nt01CapTx, 0x004u, 0x01u, 0x01u, 0x01u}, /* FS_CNT_CONTROL */
+    {Nt01CapTx, 0x100u, 0x0fu, 0x05u, 0x00u}, /* DEC0 SMIC: SWR_MIC4 */
+    {Nt01CapTx, 0x104u, 0x03u, 0x01u, 0x00u}, /* DEC0 source: SWR_MIC */
+    {Nt01CapTx, 0x404u, 0x80u, 0x00u, 0x00u}, /* DEC0 ADC_DMIC_SEL: SWR */
+    {Nt01CapTx, 0x400u, 0x3fu, 0x34u, 0x20u}, /* DEC0: clock, mute, 48 kHz */
+};
+
+int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
+{
+    if (!c || !io || !io->read || !io->write || c->attempted) return CapRegInvalid;
+    *c = (Nt01CapClock){ .io = *io };
+    /* Check all ownership guards before changing any registers. */
+    for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
+        if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &c->saved[i]))
+            return CapRegIo;
+        if (c->saved[i] & cap_clock_regs[i].busy) return CapRegBusy;
+    }
+    c->snapshot = 1u;
+    for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
+        const unsigned macro = cap_clock_regs[i].macro;
+        const uint32_t off = cap_clock_regs[i].offset;
+        const uint32_t value = (c->saved[i] & ~cap_clock_regs[i].mask) | cap_clock_regs[i].value;
+        uint32_t check;
+        if (io->read(io->ctx, macro, off, &check) || check != c->saved[i]) return CapRegIo;
+        c->attempted |= 1u << i; /* Include an ambiguous failed write in the unwind. */
+        if (i == 1u && io->write(io->ctx, macro, off, value | 2u)) return CapRegIo;
+        if ((i == 1u || value != check) && io->write(io->ctx, macro, off, value)) return CapRegIo;
+        if (io->read(io->ctx, macro, off, &check) || check != value) return CapRegIo;
+    }
+    return 0;
+}
+
+int nt01_cap_clock_off(Nt01CapClock *c)
+{
+    if (!c) return CapRegInvalid;
+    const Nt01CapClockIo *io = &c->io;
+    for (unsigned i = Nt01CapClockRegs; i-- > 0u;) {
+        const uint32_t bit = 1u << i;
+        if (!(c->attempted & bit)) continue;
+        const unsigned macro = cap_clock_regs[i].macro;
+        const uint32_t off = cap_clock_regs[i].offset, mask = cap_clock_regs[i].mask;
+        uint32_t check;
+        if (io->read(io->ctx, macro, off, &check)) return CapRegRestore;
+        const uint32_t value = (check & ~mask) | (c->saved[i] & mask);
+        if (value != check && io->write(io->ctx, macro, off, value)) return CapRegRestore;
+        if (io->read(io->ctx, macro, off, &check) || check != c->saved[i]) return CapRegRestore;
+        c->attempted &= ~bit;
+    }
+    if (c->snapshot) {
+        for (unsigned i = 0u; i < Nt01CapClockRegs; ++i) {
+            uint32_t check;
+            if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &check) ||
+                check != c->saved[i]) return CapRegRestore;
+        }
+    }
+    c->restored = c->snapshot;
+    return 0;
 }

@@ -189,7 +189,7 @@ PrmDiagnostic gPrm;
 struct sysctl_oid gPrmTestOid, gPrmDiagOid, gSwrTestOid, gSwrDiagOid, gSwrColdTestOid, gSwrColdDiagOid;
 enum : uint32_t {
     kDiagClocks = 1u, kDiagRelease = 2u, kDiagSwr = 3u, kDiagInProgress = 4u, kDiagSwrCold = 5u, kDiagSwrId = 6u,
-    kDiagCapture3 = 7u, kDiagCapture4 = 8u,
+    kDiagCapture3 = 7u, kDiagCapture4 = 8u, kDiagCaptureClock3 = 9u, kDiagCaptureClock4 = 10u,
 };
 struct PassiveSwrReport {
     uint32_t run, scanned;
@@ -781,7 +781,11 @@ void onGlinkReceive(void *, const uint8_t *data, uint32_t length) {
 // before the speaker's permissive WRITE_DONE/token matching. No waits here.
 Nt01Capture gCapture;
 Nt01CapReport gCapPublished;
+Nt01CapClock gCapClock;
+MmioMap gCapMacros[Nt01CapMacroCount];
+uint64_t gCapPrmDeadline;
 struct sysctl_oid gCapTestOid, gCapDiagOid;
+int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report);
 
 uint32_t captureFsr() {
     if (!g.smmuOk || !g.smmu.va) return UINT32_MAX;
@@ -817,21 +821,29 @@ bool captureReply(const RxMsg &m) {
                             nt01_adsp_channel_epoch(g.chan)) != 0;
 }
 
-// Called from the diagnostic arbiter on every active tick. Never run a PRM
-// probe concurrently, and let playback run on the very same worker iteration.
+// The diagnostic arbiter grants exclusive host PRM ownership. Both capture
+// clock and graph traffic enqueue one stage at a time without waiting for DSP.
 void stepCapture(uint32_t request, bool ready, bool idle, uint64_t epoch) {
+    if (gCapture.report.blocked && !gCapture.report.active) return;
     if (!gCapture.report.active) {
-        const Nt01CapIo io = {nullptr, captureSend, captureSync};
+        const Nt01CapIo io = {nullptr, captureSend, captureSync, captureClock};
         const bool usable = ready && idle && g.smmuOk && g.captureVa && g.graphsOpen &&
             !gPrm.lease.pending.token && !gPrm.lease.held && !g.smmuStageErr;
-        nt01_cap_begin(&gCapture, &io, nowMs(), epoch, request == kDiagCapture3 ? 3u : 4u,
-                       g.handle, usable);
+        const uint32_t mode = request == kDiagCapture3 ? 3u : request == kDiagCapture4 ? 4u :
+                              request == kDiagCaptureClock3 ? 13u : 14u;
+        nt01_cap_begin(&gCapture, &io, nowMs(), epoch, mode, g.handle, usable);
+        if (gCapture.report.active && gCapture.report.clocked) {
+            gCapClock = {};
+            gPrm.epoch = epoch;
+        }
     }
     nt01_cap_tick(&gCapture, nowMs(), epoch, captureFsr(), !idle || !ready);
     IOLockLock(g.stateLock);
     gCapPublished = gCapture.report;
     IOLockUnlock(g.stateLock);
-    if (!gCapture.report.active) __atomic_store_n(&gPrm.command, 0u, __ATOMIC_RELEASE);
+    // Fence diagnostics after an unresolved clock transaction. Playback is not fenced.
+    if (!gCapture.report.active && !gCapture.report.clk.held && !gCapture.report.clk.pending)
+        __atomic_store_n(&gPrm.command, 0u, __ATOMIC_RELEASE);
 }
 
 void onWriteDone(const Nt01ArAnswer &a, uint64_t host) {
@@ -974,11 +986,7 @@ uint32_t takePrmReply(uint8_t *reply, uint32_t cap) {
     return n;
 }
 
-Nt01PrmXferResult exchangePrm(void *, const Nt01PrmRequest *req, const uint8_t *out,
-                             uint32_t size, uint8_t *reply, uint32_t cap, uint32_t *received) {
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(kPrmTimeoutMs, kMillisecondScale, &deadline);
-    *received = 0u;
+bool queuePrm(const Nt01PrmRequest *req, const uint8_t *out, uint32_t size, uint64_t deadline) {
     IOLockLock(g.stateLock);
     gPrm.match = *req;
     gPrm.matchEpoch = gPrm.epoch;
@@ -988,8 +996,17 @@ Nt01PrmXferResult exchangePrm(void *, const Nt01PrmRequest *req, const uint8_t *
         IOLockLock(g.stateLock);
         gPrm.match.token = 0u;
         IOLockUnlock(g.stateLock);
-        return Nt01PrmXferNotSent;
+        return false;
     }
+    return true;
+}
+
+Nt01PrmXferResult exchangePrm(void *, const Nt01PrmRequest *req, const uint8_t *out,
+                             uint32_t size, uint8_t *reply, uint32_t cap, uint32_t *received) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kPrmTimeoutMs, kMillisecondScale, &deadline);
+    *received = 0u;
+    if (!queuePrm(req, out, size, deadline)) return Nt01PrmXferNotSent;
 
     IOLockLock(g.stateLock);
     for (;;) {
@@ -1004,6 +1021,73 @@ Nt01PrmXferResult exchangePrm(void *, const Nt01PrmRequest *req, const uint8_t *
 }
 
 enum { kPrmOutputBusy = -20, kPrmNotReady = -21, kPrmLinkChanged = -22 };
+
+Nt01PrmXferResult capturePrmEnqueue(void *, const Nt01PrmRequest *req, const uint8_t *out,
+                                    uint32_t size, uint8_t *, uint32_t, uint32_t *received) {
+    *received = 0u;
+    clock_interval_to_deadline(kPrmTimeoutMs, kMillisecondScale, &gCapPrmDeadline);
+    return queuePrm(req, out, size, gCapPrmDeadline) ? Nt01PrmXferUnknown : Nt01PrmXferNotSent;
+}
+
+bool captureClockAccess(unsigned macro) {
+    return macro < Nt01CapMacroCount && gCapMacros[macro].va &&
+        gPrm.epoch == nt01_adsp_channel_epoch(g.chan) &&
+        gPrm.lease.held == Nt01PrmVoteCount && !gPrm.lease.pending.token;
+}
+
+int captureClockRead(void *, unsigned macro, uint32_t offset, uint32_t *value) {
+    if (!captureClockAccess(macro)) return -1;
+    *value = rd32(gCapMacros[macro].va, offset);
+    return 0;
+}
+
+int captureClockWrite(void *, unsigned macro, uint32_t offset, uint32_t value) {
+    if (!captureClockAccess(macro)) return -1;
+    wr32(gCapMacros[macro].va, offset, value);
+    return 0;
+}
+
+int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report) {
+    Nt01PrmLease &lease = gPrm.lease;
+    const auto result = [&] (int rc) {
+        report->held = lease.held;
+        report->pending = lease.pending.token;
+        report->restored = gCapClock.restored;
+        if (rc < 0) report->rc = rc;
+        return rc;
+    };
+    if (epoch != nt01_adsp_channel_epoch(g.chan)) {
+        // The lease is no longer proof that MMIO is accessible. Quarantine it.
+        for (auto &m : gCapMacros) { if (m.map) m.map->release(); m = {}; }
+        return result(lease.held || lease.pending.token ? kPrmLinkChanged : 0);
+    }
+    if (lease.pending.token) {
+        const bool acquiring = lease.pending.enable != 0u;
+        uint8_t packet[NT01_PRM_MAX_REPLY];
+        IOLockLock(g.stateLock);
+        const uint32_t len = takePrmReply(packet, sizeof(packet));
+        IOLockUnlock(g.stateLock);
+        if (!len) return result(mach_absolute_time() >= gCapPrmDeadline ? int(Nt01PrmPending) : 1);
+        const int rc = nt01_prm_late_reply(&lease, packet, len);
+        if (rc != Nt01PrmOk && (enable || !acquiring || rc != Nt01PrmDspRejected)) return result(rc);
+    }
+    if (enable && lease.held == Nt01PrmVoteCount) {
+        if (!mapMmio(gCapMacros[Nt01CapVa], nt01_mic_board.va_macro_pa, 0x1000u) ||
+            !mapMmio(gCapMacros[Nt01CapTx], nt01_mic_board.tx_macro_pa, 0x1000u)) return result(-33);
+        const Nt01CapClockIo io = {nullptr, captureClockRead, captureClockWrite};
+        const int rc = nt01_cap_clock_on(&gCapClock, &io);
+        return result(rc ? -32 + rc : 0);
+    }
+    if (!enable && (gCapMacros[Nt01CapVa].map || gCapMacros[Nt01CapTx].map)) {
+        const int rc = nt01_cap_clock_off(&gCapClock);
+        for (auto &m : gCapMacros) { if (m.map) m.map->release(); m = {}; }
+        if (rc) return result(-32 + rc);  // Keep dependencies held if rollback was not verified.
+    }
+    const Nt01PrmIo io = {nullptr, kPrmPort, capturePrmEnqueue};
+    const int rc = nt01_prm_step(&lease, &io, enable);
+    if (rc == Nt01PrmPending) return result(1);
+    return result(rc == Nt01PrmOk && (enable || lease.held) ? 1 : rc);
+}
 
 void updatePrmReport(int rc) {
     const Nt01PrmLease &l = gPrm.lease;
@@ -1142,7 +1226,8 @@ void stepPrmDiagnostic(uint32_t mode) {
         !__atomic_load_n(&g.wantOutput, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g.toneSel, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g.wantReprobe, __ATOMIC_ACQUIRE);
-    if (requested == kDiagCapture3 || requested == kDiagCapture4) {
+    if (requested == kDiagCapture3 || requested == kDiagCapture4 ||
+        requested == kDiagCaptureClock3 || requested == kDiagCaptureClock4) {
         drainRxNow();
         stepCapture(requested, ready, idle, epoch);
         return;
@@ -1927,13 +2012,14 @@ int capTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int val = 0;
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr || !val) return err;
-    if (val != 3 && val != 4) return EINVAL;
+    if (val != 3 && val != 4 && val != 13 && val != 14) return EINVAL;
     if (!g.stateLock) return ENXIO;
     IOLockLock(g.stateLock);
     const bool blocked = gCapPublished.blocked != 0u;
     IOLockUnlock(g.stateLock);
     if (blocked) return EIO;
-    return queueDiagnostic(val == 3 ? kDiagCapture3 : kDiagCapture4);
+    return queueDiagnostic(val == 3 ? kDiagCapture3 : val == 4 ? kDiagCapture4 :
+                           val == 13 ? kDiagCaptureClock3 : kDiagCaptureClock4);
 }
 
 int capDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1948,11 +2034,14 @@ int capDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
              "scope=cap-dma run=%u active=%u intf=%u stage=%u rc=%d fail=%u dsp=%08x "
              "cleanup=%u/%08x ack=%08x held=%x blocked=%u handle=%08x "
              "sent=%u done=%u flight=%u max=%u bytes=%u ignored=%u cancelled=%u "
-             "fsr=%08x elapsed_ms=%u span_ms=%u max_gap_ms=%u",
+             "fsr=%08x elapsed_ms=%u span_ms=%u max_gap_ms=%u ign=%u/%u/%08x/%08x/%08x "
+             "clocked=%u clk_rc=%d clk_restored=%u clk_held=%u clk_pending=%08x",
              r.run, r.active, r.intf, r.stage, r.rc, r.failed_stage, r.dsp_status,
              r.cleanup_stage, r.cleanup_status, r.ack_mask, r.held, r.blocked, r.handle,
              r.sent, r.done, r.flight, r.high_water, r.last_bytes, r.ignored, r.cancelled,
-             r.fsr, r.elapsed_ms, r.span_ms, r.max_gap_ms);
+             r.fsr, r.elapsed_ms, r.span_ms, r.max_gap_ms,
+             r.ign_stage, r.ign_len, r.ign_src, r.ign_op, r.ign_w0,
+             r.clocked, r.clk.rc, r.clk.restored, r.clk.held, r.clk.pending);
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -2120,7 +2209,7 @@ void registerAudioSysctls() {
     gReprobeOid.oid_descr = "Write 1 to re-run AW882xx read-only probe / ACF init asynchronously";
     gReprobeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gReprobeOid);
-    registerLpassSysctl(gCapTestOid, "nt01_cap_test", "One-shot RXTX DMA, write interface index 4 or 3",
+    registerLpassSysctl(gCapTestOid, "nt01_cap_test", "One-shot RXTX DMA: 3/4 unclocked, 13/14 clocked",
                       CTLTYPE_INT | CTLFLAG_RW, "I", capTestSysctl);
     registerLpassSysctl(gCapDiagOid, "nt01_cap_diag", "Capture transport, no analog input or user PCM",
                       CTLTYPE_STRING | CTLFLAG_RD, "A", capDiagSysctl);

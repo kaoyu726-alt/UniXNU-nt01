@@ -171,6 +171,27 @@ Nt01PrmResult nt01_prm_acquire(Nt01PrmLease *lease, const Nt01PrmIo *io)
     return Nt01PrmOk;
 }
 
+Nt01PrmResult nt01_prm_step(Nt01PrmLease *lease, const Nt01PrmIo *io, int enable)
+{
+    if (!lease || !io || !io->exchange || !valid_port(io->port) || lease->held > Nt01PrmVoteCount)
+        return Nt01PrmInvalid;
+    if (lease->pending.token) return Nt01PrmPending;
+    if (lease->held && (lease->io.port != io->port || lease->io.ctx != io->ctx ||
+                        lease->io.exchange != io->exchange)) return Nt01PrmBusy;
+    if (enable) {
+        if (lease->held == Nt01PrmVoteCount) return Nt01PrmOk;
+        if (!lease->held && UINT32_MAX - lease->last_token < 2u * Nt01PrmVoteCount)
+            return Nt01PrmTokenExhausted;
+        lease->io = *io;
+        return lease->start_error = transact(lease, (Nt01PrmVote)lease->held, 1u);
+    }
+    if (!lease->held) {
+        lease->io = (Nt01PrmIo){ 0 };
+        return Nt01PrmOk;
+    }
+    return lease->cleanup_error = transact(lease, (Nt01PrmVote)(lease->held - 1u), 0u);
+}
+
 Nt01PrmResult nt01_prm_late_reply(Nt01PrmLease *lease, const uint8_t *reply, uint32_t size)
 {
     if (!lease || !lease->pending.token) return Nt01PrmInvalid;

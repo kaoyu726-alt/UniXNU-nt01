@@ -19,14 +19,20 @@ extern "C" {
 enum {
     CapIdle, CapOpenMic, CapConfigMic, CapOpenStream, CapConfigStream, CapConfigShmem,
     CapMap, CapPrepareMic, CapPrepareStream, CapStartMic, CapStartStream, CapRead,
-    CapStopStream, CapStopMic, CapCloseStream, CapCloseMic, CapUnmap, CapFinish
+    CapStopStream, CapStopMic, CapCloseStream, CapCloseMic, CapUnmap, CapFinish,
+    CapClockOn, CapClockOff
 };
 
 enum {
     CapOk = 0, CapUnavailable = -1, CapInterrupted = -2, CapSendFailed = -3,
     CapTimeout = -4, CapRejected = -5, CapBadMap = -6, CapBadRead = -7,
-    CapLinkLost = -8, CapFault = -9, CapDmaError = -10, CapCadence = -11
+    CapLinkLost = -8, CapFault = -9, CapDmaError = -10, CapCadence = -11, CapClockError = -12
 };
+
+typedef struct {
+    uint32_t restored, held, pending;
+    int rc;
+} Nt01CapClockReport;
 
 typedef struct {
     void *ctx;
@@ -34,12 +40,18 @@ typedef struct {
     /* Sync for device before submit, sync for CPU only after a matched READ_DONE.
      * Return nonzero only on a local DMA error. No PCM is retained or published. */
     int (*sync)(void *ctx, uint32_t slot, uint32_t bytes, int for_cpu);
+    /* One nonblocking clock lifecycle step: 0 complete, >0 pending, <0 failed.
+     * Disable is called even if enable failed or never ran. */
+    int (*clock)(void *ctx, uint64_t epoch, int enable, Nt01CapClockReport *report);
 } Nt01CapIo;
 
 typedef struct {
     uint32_t run, active, intf, stage, failed_stage, dsp_status, cleanup_stage, cleanup_status;
     uint32_t handle, sent, done, flight, high_water, last_bytes, ignored, fsr, blocked;
     uint32_t elapsed_ms, span_ms, max_gap_ms, ack_mask, held, cancelled;
+    uint32_t ign_stage, ign_len, ign_src, ign_op, ign_w0; /* first ignored; w0 = payload word 0 */
+    uint32_t clocked;
+    Nt01CapClockReport clk;
     int rc;
 } Nt01CapReport;
 
@@ -52,11 +64,29 @@ typedef struct {
 } Nt01Capture;
 
 void nt01_cap_begin(Nt01Capture *c, const Nt01CapIo *io, uint64_t now, uint64_t epoch,
-                    uint32_t intf, uint32_t speaker_handle, int ready);
+                    uint32_t mode, uint32_t speaker_handle, int ready);
 void nt01_cap_tick(Nt01Capture *c, uint64_t now, uint64_t epoch, uint32_t fsr, int yield_output);
 /* Returns one for the private destination port, even for stale or malformed packets. */
 int nt01_cap_receive(Nt01Capture *c, const uint8_t *packet, uint32_t bytes,
                      uint64_t now, uint64_t epoch);
+
+enum { Nt01CapVa, Nt01CapTx, Nt01CapMacroCount, Nt01CapClockRegs = 10 };
+enum { CapRegInvalid = -1, CapRegBusy = -2, CapRegIo = -3, CapRegRestore = -4 };
+typedef struct {
+    void *ctx;
+    int (*read)(void *ctx, unsigned macro, uint32_t offset, uint32_t *value);
+    int (*write)(void *ctx, unsigned macro, uint32_t offset, uint32_t value);
+} Nt01CapClockIo;
+typedef struct {
+    Nt01CapClockIo io;
+    uint32_t saved[Nt01CapClockRegs], attempted, snapshot, restored;
+} Nt01CapClock;
+
+/* The owner must hold all three PRM votes and have exclusive clock access.
+ * No reset/SWR/analog operations; leave the PGA digitally muted. Restore before
+ * releasing votes, including after a partial start. */
+int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io);
+int nt01_cap_clock_off(Nt01CapClock *c);
 
 #ifdef __cplusplus
 }

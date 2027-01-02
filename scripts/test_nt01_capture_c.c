@@ -10,7 +10,78 @@ typedef struct {
     unsigned steps[32], sync_in, sync_out, commands, reads, fail_send, fail_sync;
     uint32_t token, op, seq, owned[8];
     uint64_t ms;
+    Nt01CapClock clock;
+    uint32_t regs[Nt01CapClockRegs];
+    unsigned writes[24], write_count, fail_write, votes, clock_calls;
+    int restoring, refuse_restore;
 } Bus;
+
+static const struct { unsigned macro; uint32_t offset, initial, enabled; } clock_regs[] = {
+    {Nt01CapVa, 0x000, 0xa0, 0xa1}, {Nt01CapVa, 0x004, 0x40, 0x41},
+    {Nt01CapVa, 0x080, 0x20, 0x22}, {Nt01CapTx, 0x090, 0xa0, 0xa1},
+    {Nt01CapTx, 0x000, 0x80, 0x81}, {Nt01CapTx, 0x004, 0xf0, 0xf1},
+    {Nt01CapTx, 0x100, 0x22, 0x25}, {Nt01CapTx, 0x104, 0x11, 0x11},
+    {Nt01CapTx, 0x404, 0x90, 0x10}, {Nt01CapTx, 0x400, 0x83, 0xb4},
+};
+
+static unsigned clock_index(unsigned macro, uint32_t offset)
+{
+    for (unsigned i = 0; i < Nt01CapClockRegs; ++i)
+        if (clock_regs[i].macro == macro && clock_regs[i].offset == offset) return i;
+    assert(!"unexpected clock register access");
+    return 0;
+}
+
+static int clock_read(void *ctx, unsigned macro, uint32_t offset, uint32_t *value)
+{
+    Bus *b = ctx;
+    assert(b->votes == 3);
+    *value = b->regs[clock_index(macro, offset)];
+    return 0;
+}
+
+static int clock_write(void *ctx, unsigned macro, uint32_t offset, uint32_t value)
+{
+    Bus *b = ctx;
+    assert(b->votes == 3);
+    const unsigned i = clock_index(macro, offset);
+    assert(b->write_count < sizeof(b->writes) / sizeof(b->writes[0]));
+    b->writes[b->write_count++] = i;
+    if (!b->restoring) {
+        assert(!b->commands);
+        const int pulse = i == 1 && b->write_count == 2;
+        assert(value == (clock_regs[i].enabled | (pulse ? 2u : 0u)));
+    } else if (b->refuse_restore) {
+        return 0; /* dropped write detected by readback */
+    }
+    b->regs[i] = value;
+    return b->write_count == b->fail_write ? -1 : 0;
+}
+
+static int clock_step(void *ctx, uint64_t epoch, int enable, Nt01CapClockReport *r)
+{
+    Bus *b = ctx;
+    assert(epoch == 3 && b->c.report.clocked);
+    ++b->clock_calls;
+    if (enable) {
+        assert(!b->commands && b->c.report.stage == CapClockOn);
+        if (b->votes < 3) { r->held = ++b->votes; return 1; }
+        const Nt01CapClockIo io = {b, clock_read, clock_write};
+        return r->rc = nt01_cap_clock_on(&b->clock, &io);
+    }
+    assert(b->c.report.stage == CapClockOff);
+    assert(!b->c.report.held && !b->c.report.flight && !b->c.pending);
+    if (b->commands) assert(b->steps[b->commands - 1] == CapUnmap);
+    if (!b->restoring) {
+        b->restoring = 1;
+        const int rc = nt01_cap_clock_off(&b->clock);
+        if (rc) return r->rc = rc;
+        r->restored = b->clock.restored;
+    }
+    for (unsigned i = 0; i < Nt01CapClockRegs; ++i) assert(b->regs[i] == clock_regs[i].initial);
+    if (b->votes) { r->held = --b->votes; return 1; }
+    return 0;
+}
 
 static uint32_t get(const uint8_t *p)
 {
@@ -40,6 +111,7 @@ static int send_msg(void *ctx, const uint8_t *p, uint32_t n, uint64_t epoch, uin
 {
     Bus *b = ctx;
     const unsigned step = b->c.report.stage;
+    assert(b->c.report.clocked ? b->votes == 3 && !b->restoring : !b->clock_calls);
     assert(epoch == 3u && n <= 480u && get(p) == (n << 8 | 0x60u));
     assert(get(p + 8) == 0x2003u && get(p + 16) > b->seq && (get(p + 16) >> 31));
     b->seq = get(p + 16);
@@ -75,7 +147,7 @@ static int send_msg(void *ctx, const uint8_t *p, uint32_t n, uint64_t epoch, uin
 
 static void begin(Bus *b, unsigned intf, int ready)
 {
-    Nt01CapIo io = {b, send_msg, sync_slot};
+    Nt01CapIo io = {b, send_msg, sync_slot, clock_step};
     nt01_cap_begin(&b->c, &io, b->ms, 3, intf, Speaker, ready);
 }
 
@@ -105,6 +177,8 @@ static void advance(Bus *b, unsigned until)
     for (unsigned i = 0; b->c.report.active && i < 24u; ++i) {
         tick(b);
         if (b->c.report.stage == until || !b->c.report.active) return;
+        if (!b->c.pending && (b->c.report.stage == CapClockOn || b->c.report.stage == CapClockOff ||
+                              b->c.report.stage == CapOpenMic)) continue;
         assert(b->c.pending);
         ack(b, 0, Capture);
     }
@@ -267,11 +341,142 @@ static void isolation(void)
     assert(b.c.report.rc==CapRejected && b.c.report.dsp_status==6 && !b.sync_in);
 }
 
+static void ignored_packet(void)
+{
+    Bus b = {0};
+    uint8_t p[84];
+    const Nt01CapReport *r = &b.c.report;
+    setup(&b);
+    header(p, 32, 0x6123, b.owned[0], NT01_GPR_OP_BASIC_RESULT);
+    put(p + 24, NT01_AR_OP_READ);
+    put(p + 12, NT01_AR_PORT);
+    assert(!nt01_cap_receive(&b.c, p, 32, b.ms, 3));
+    put(p + 12, NT01_AR_CAPTURE_PORT);
+    assert(nt01_cap_receive(&b.c, p, 32, b.ms, 5));
+    assert(!r->ignored && !r->ign_len);
+    assert(nt01_cap_receive(&b.c, p, 32, b.ms, 3));
+    assert(r->ignored == 1 && r->ign_stage == CapRead && r->ign_len == 32);
+    assert(r->ign_src == 0x6123 && r->ign_op == NT01_GPR_OP_BASIC_RESULT);
+    assert(r->ign_w0 == NT01_AR_OP_READ && r->flight == 4 && !r->rc);
+    unsigned n = reply(&b, 0, p);
+    put(p + 16, 0x8000deadu);
+    assert(nt01_cap_receive(&b.c, p, n, b.ms, 3));
+    assert(r->ignored == 2 && r->ign_src == 0x6123 && r->ign_w0 == NT01_AR_OP_READ);
+
+    b = (Bus){0};
+    setup(&b);
+    b.ms += 400;
+    tick(&b);
+    assert(r->stage == CapStopStream && r->rc == CapTimeout);
+    for (unsigned i = 0; i < 4; ++i) {
+        n = reply(&b, i, p);
+        put(p + 24, 0x1a);
+        assert(nt01_cap_receive(&b.c, p, n, b.ms, 3));
+    }
+    ack(&b, 0, 0);
+    advance(&b, CapFinish);
+    assert(r->ignored == 4 && r->cancelled == 4 && !r->done && !b.sync_in);
+    assert(r->ign_stage == CapStopStream && r->ign_len == 80 && r->ign_src == NT01_AR_IID_CAP_SHMEM);
+    assert(r->ign_op == NT01_AR_OP_READ_DONE && r->ign_w0 == 0x1a);
+    assert(nt01_cap_receive(&b.c, p, n, b.ms, 3) && r->ignored == 4);
+    begin(&b, 3, 1);
+    assert(r->run == 2 && !r->ignored && !r->ign_stage && !r->ign_len && !r->ign_src &&
+           !r->ign_op && !r->ign_w0);
+
+    tick(&b);
+    uint8_t truncated[NT01_GPR_HEADER_BYTES];
+    header(truncated, sizeof(truncated), 0x5555, b.token, NT01_AR_OP_READ_DONE);
+    put(truncated, 0x2070u); /* advertised 32 bytes, 28-byte header; actually only 24 */
+    assert(nt01_cap_receive(&b.c, truncated, sizeof(truncated), b.ms, 3));
+    assert(r->ignored == 1 && r->ign_stage == CapOpenMic && r->ign_len == sizeof(truncated));
+    assert(r->ign_src == 0x5555 && r->ign_op == NT01_AR_OP_READ_DONE && !r->ign_w0);
+
+    b = (Bus){0};
+    setup(&b);
+    n = reply(&b, 0, p);
+    assert(nt01_cap_receive(&b.c, p, n, b.ms + 400, 3));
+    assert(r->ignored == 1 && r->ign_stage == CapRead && r->ign_op == NT01_AR_OP_READ_DONE);
+    assert(!r->done && !b.sync_in); /* receipt at deadline, before the STOP tick */
+}
+
+static void init_clock(Bus *b)
+{
+    for (unsigned i = 0; i < Nt01CapClockRegs; ++i) b->regs[i] = clock_regs[i].initial;
+}
+
+static void clocked_capture(void)
+{
+    for (unsigned mode = 13; mode <= 14; ++mode) {
+        Bus b = {0};
+        init_clock(&b);
+        begin(&b, mode, 1);
+        assert(b.c.report.intf == mode - 10 && b.c.report.stage == CapClockOn);
+        advance(&b, CapRead);
+        assert(b.votes == 3 && b.clock_calls == 4 && b.write_count == 10);
+        assert(b.writes[0] == 0 && b.writes[1] == 1 && b.writes[2] == 1 && b.writes[3] == 2);
+        for (unsigned i = 0; i < Nt01CapClockRegs; ++i) assert(b.regs[i] == clock_regs[i].enabled);
+        if (mode == 14) {
+            for (unsigned i = 0; i < NT01_CAP_PERIODS; ++i) {
+                uint8_t p[84];
+                const unsigned n = reply(&b, i % NT01_CAP_SLOTS, p);
+                b.ms += 10;
+                assert(nt01_cap_receive(&b.c, p, n, b.ms, 3));
+                if (i + 1 < NT01_CAP_PERIODS) tick(&b);
+            }
+        } else b.ms += 401;
+        advance(&b, CapFinish);
+        assert(b.c.report.rc == (mode == 14 ? CapOk : CapTimeout));
+        assert(b.c.report.clk.restored && !b.c.report.clk.held && !b.c.report.blocked);
+        assert(b.write_count == 19 && !b.votes);
+        for (unsigned i = 11; i < b.write_count; ++i) assert(b.writes[i-1] > b.writes[i]);
+        assert(b.writes[10] == 9 && b.writes[18] == 0);
+    }
+    for (unsigned fail = 1; fail <= 10; ++fail) {
+        Bus b = {0};
+        init_clock(&b);
+        b.fail_write = fail;
+        begin(&b, 14, 1);
+        advance(&b, CapFinish);
+        assert(!b.commands && !b.votes && b.c.report.clk.restored);
+        assert(b.c.report.rc == CapClockError && b.c.report.clk.rc == CapRegIo);
+    }
+    Bus b = {0};
+    init_clock(&b);
+    begin(&b, 14, 1);
+    advance(&b, CapRead);
+    b.refuse_restore = 1;
+    b.ms += 401;
+    advance(&b, CapFinish);
+    assert(b.c.report.blocked && b.c.report.clk.rc == CapRegRestore);
+    assert(b.c.report.clk.held == 3 && !b.c.report.clk.restored);
+    assert(b.write_count == 11 && b.writes[10] == 9); /* Preserve upstream clocks. */
+
+    b = (Bus){0};
+    init_clock(&b);
+    begin(&b, 13, 1);
+    tick(&b);
+    nt01_cap_tick(&b.c, b.ms, 3, 0, 1);
+    advance(&b, CapFinish);
+    assert(b.c.report.rc == CapInterrupted && !b.commands && !b.write_count && !b.votes);
+
+    b = (Bus){0};
+    init_clock(&b);
+    b.regs[9] |= 0x20;
+    begin(&b, 13, 1);
+    for (unsigned i = 0; i < 4; ++i) tick(&b);
+    assert(b.c.report.stage == CapClockOff && b.c.report.clk.rc == CapRegBusy && !b.write_count);
+    b.regs[9] &= ~0x20u;
+    advance(&b, CapFinish);
+    assert(!b.votes && !b.c.report.clk.restored);
+}
+
 int main(void)
 {
     normal();
     failures();
     isolation();
-    puts("PASS capture: 100 periods, isolated ports/handles, DMA ownership, deadlines, reverse cleanup");
+    ignored_packet();
+    clocked_capture();
+    puts("PASS capture: unclocked/clocked, ignored packets, DMA deadlines, graph and VA/TX rollback");
     return 0;
 }

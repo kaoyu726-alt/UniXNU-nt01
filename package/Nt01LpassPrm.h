@@ -92,7 +92,12 @@ Nt01PrmReply nt01_prm_reply(const uint8_t *in, uint32_t size, const Nt01PrmReque
  * dependencies intact until a late terminal reply resolves it. */
 Nt01PrmResult nt01_prm_acquire(Nt01PrmLease *lease, const Nt01PrmIo *io);
 Nt01PrmResult nt01_prm_release(Nt01PrmLease *lease);
-/* Resolve only the pending token; sends no traffic. Then call release, not acquire. */
+/* Dispatch at most one vote using the caller's nonblocking exchange adapter.
+ * After a matched completion, the owner may advance the prefix or unwind it.
+ * No implicit retries or rollback; no traffic if already at the requested end. */
+Nt01PrmResult nt01_prm_step(Nt01PrmLease *lease, const Nt01PrmIo *io, int enable);
+/* Resolve only the pending token; sends no traffic. For a timed-out synchronous
+ * lease, follow a late acquire with release rather than another acquire. */
 Nt01PrmResult nt01_prm_late_reply(Nt01PrmLease *lease, const uint8_t *reply, uint32_t size);
 
 #ifdef __cplusplus

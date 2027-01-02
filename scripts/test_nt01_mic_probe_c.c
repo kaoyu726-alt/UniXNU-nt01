@@ -149,6 +149,37 @@ static void test_prm_wire(void)
     assert(nt01_prm_reply(bytes, 44, &q, &status) == Nt01PrmIgnoreReply);
 }
 
+static void test_prm_steps(void)
+{
+    PrmMock m = {0};
+    Nt01PrmLease lease = {0};
+    Nt01PrmIo io = prm_io(&m);
+    uint8_t reply[32];
+    for (unsigned i = 0; i < 6; ++i) {
+        const int enable = i < 3;
+        m.unknown_on = i + 1;
+        const unsigned prefix = lease.held;
+        assert(nt01_prm_step(&lease, &io, enable) == Nt01PrmPending);
+        assert(lease.held == prefix && m.calls == i + 1);
+        assert(nt01_prm_step(&lease, &io, !enable) == Nt01PrmPending && m.calls == i + 1);
+        prm_response(reply, sizeof(reply), &lease.pending, 0);
+        word32(reply + 16, lease.pending.token + 1);
+        assert(nt01_prm_late_reply(&lease, reply, sizeof(reply)) == Nt01PrmPending);
+        word32(reply + 16, lease.pending.token);
+        assert(nt01_prm_late_reply(&lease, reply, sizeof(reply)) == Nt01PrmOk);
+        assert(!lease.pending.token && lease.held == m.held);
+    }
+    assert(nt01_prm_step(&lease, &io, 0) == Nt01PrmOk && m.calls == 6);
+    assert(!lease.held && !m.held && !lease.io.exchange);
+
+    m = (PrmMock){.rejected_on = 2};
+    assert(nt01_prm_step(&lease, &io, 1) == Nt01PrmOk);
+    assert(nt01_prm_step(&lease, &io, 1) == Nt01PrmDspRejected && m.calls == 2);
+    assert(lease.held == 1 && m.held == 1 && !lease.pending.token);
+    assert(nt01_prm_step(&lease, &io, 0) == Nt01PrmOk && m.calls == 3);
+    assert(!lease.held && !m.held);
+}
+
 static void test_prm_lease(void)
 {
     PrmMock m = { 0 };
@@ -600,6 +631,7 @@ static void test_one_shot_with_prm(void)
 int main(void)
 {
     test_prm_wire();
+    test_prm_steps();
     test_prm_lease();
     test_stock_profile();
     test_tx_identification();
