@@ -799,6 +799,23 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn('return val == 1 ? queueDiagnostic(kDiagSwr) : EINVAL;', audio)
         self.assertIn('"nt01_swr_diag", "Read-only VA SoundWire census and gate status"', audio)
 
+    def test_swr_cold_probe_is_opt_in_and_reversible(self):
+        audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        cold_fn = audio[audio.index('void runSwrCold('):audio.index('void stepPrmDiagnostic(')]
+        self.assertIn('nt01_wifi_stats[6]', cold_fn)
+        self.assertIn('Nt01SwrColdRailsUnready', cold_fn)
+        self.assertIn('nt01_swr_cold_run(', cold_fn)
+        self.assertIn('for (auto &w : wins.view) if (w.map) w.map->release();', cold_fn)
+        self.assertNotIn('rpmh', cold_fn.lower())
+        self.assertIn('"nt01_swr_cold_probe"', audio)
+        self.assertIn('"nt01_swr_cold_diag"', audio)
+        self.assertNotIn('CTLFLAG_ANYBODY', audio)
+        cold_c = (PKG / 'Nt01SwrCold.c').read_text(encoding='utf-8')
+        self.assertIn('Nt01SwrColdAlreadyActive', cold_c)
+        self.assertIn('Nt01SwrColdRestoreFailed', cold_c)
+        self.assertIn('nt01_mic_probe_read_tx(', cold_c)
+        self.assertIn('NT01_SWR_COLD_M_V2_INTR_CPU_EN, 0u', cold_c)
+
     def test_lpass_diagnostic_keeps_speaker_traffic_untimed(self):
         audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
         rx = audio[audio.index('void onGlinkReceive('):audio.index('void onWriteDone(')]

@@ -119,6 +119,8 @@ jobs:
           /tmp/test_nt01_mic_probe_c
           cc -std=c11 -Wall -Wextra -Werror -I device/package device/scripts/test_nt01_swr_passive_c.c device/package/Nt01SwrPassive.c device/package/Nt01MicProbe.c -o /tmp/test_nt01_swr_passive_c
           /tmp/test_nt01_swr_passive_c
+          cc -std=c11 -Wall -Wextra -Werror -I device/package device/scripts/test_nt01_swr_cold_c.c device/package/Nt01SwrCold.c device/package/Nt01MicProbe.c -o /tmp/test_nt01_swr_cold_c
+          /tmp/test_nt01_swr_cold_c
           python3 UniXNU/scripts/porting-record.py check --device device
           dtc -I dts -O dtb -i UniXNU-sm8550-common/dts -o /tmp/nt01.dtb device/dts/nt01.dts
           ls -lh /tmp/nt01.dtb
