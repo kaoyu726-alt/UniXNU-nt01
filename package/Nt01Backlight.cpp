@@ -11,6 +11,8 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <sys/sysctl.h>
+#include <string.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -39,6 +41,8 @@ extern "C" void nt01_backlight_static_init(void) __asm__("__GLOBAL__sub_I_Nt01Ba
 // [11] last hw op rc
 extern "C" {
 volatile int32_t nt01_backlight_stats[12];
+extern volatile uint32_t native_legacy_panel_off;
+extern volatile uint32_t nt01_display_sleep_state;
 void nt01_gcc_vote_lock(void);
 void nt01_gcc_vote_unlock(void);
 }
@@ -155,7 +159,19 @@ bool busTransfer(PolledBus &bus, uint8_t regAddr, uint8_t &val, bool isWrite) {
 
 // Vote SM8650 QUPv3 I2C HUB SE8 clocks, poll CBCRs unhalted, check GPIO 206/207 mux,
 // run a polled LP8556 read or write, then release only newly added clock votes.
-int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCtrl) {
+struct Lp8556DiagSnap {
+    uint8_t brt;
+    uint8_t ctrl;
+    uint8_t fault;
+    uint8_t id;
+    uint8_t cfg0;
+    uint8_t cfg1;
+    uint8_t cfg3;
+    uint8_t savedCtrl;
+    uint8_t ctrlKnown;
+};
+
+int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCtrl, Lp8556DiagSnap *outSnap = nullptr) {
     Window votes = {}, cbcrCommon = {}, cbcrSe = {}, pins = {}, se = {};
     if (!mapWindow(votes, NT01_GCC_BASE + 0x52000ULL, 0x1000ULL, true) ||
         !mapWindow(cbcrCommon, NT01_GCC_BASE + 0x23000ULL, 0x1000ULL, false) ||
@@ -248,6 +264,18 @@ int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCt
                     PolledBus bus = {};
                     if (!busPrepare(bus, se.va)) {
                         rc = -19;
+                    } else if (!isWrite && outSnap != nullptr) {
+                        if (busTransfer(bus, NT01_LP8556_REG_BRIGHTNESS, outSnap->brt, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_DEV_CTRL, outSnap->ctrl, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_FAULT, outSnap->fault, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_ID, outSnap->id, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG0, outSnap->cfg0, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG1, outSnap->cfg1, false) &&
+                            busTransfer(bus, NT01_LP8556_REG_EPROM_CFG3, outSnap->cfg3, false)) {
+                            rc = 0;
+                        } else {
+                            rc = -6;
+                        }
                     } else if (!isWrite) {
                         uint8_t brt = 0u, ctrl = 0u;
                         if (busTransfer(bus, NT01_LP8556_REG_BRIGHTNESS, brt, false) &&
@@ -307,12 +335,82 @@ int lp8556LockedOp(bool isWrite, uint32_t level, uint8_t *outBrt, uint8_t *outCt
     unmapWindow(cbcrSe);
     unmapWindow(cbcrCommon);
     unmapWindow(votes);
-    nt01_backlight_stats[11] = rc;
+    if (!outSnap) nt01_backlight_stats[11] = rc;
     if (rc != 0) {
         IOLog("NT01 Backlight: op wr=%u rc=%d clk=%u sda=0x%x scl=0x%x fw=0x%x dis=0x%x cc=0x%x sc=0x%x\n",
               isWrite ? 1u : 0u, rc, clocked ? 1u : 0u, sdaCfg, sclCfg, fw, ifDis, clk, scl);
     }
     return rc;
+}
+
+int lp8556ReadDiag(Lp8556DiagSnap *outSnap) {
+    if (!outSnap) return -22;
+    memset(outSnap, 0, sizeof(*outSnap));
+    if (!gHwLock) return -12;
+    IOLockLock(gHwLock);
+    outSnap->savedCtrl = gSavedDevCtrl;
+    outSnap->ctrlKnown = gDevCtrlKnown ? 1u : 0u;
+    if (nt01_backlight_stats[0] < 2) {
+        IOLockUnlock(gHwLock);
+        return -19;
+    }
+    const int rc = lp8556LockedOp(false, 0u, nullptr, nullptr, outSnap);
+    IOLockUnlock(gHwLock);
+    return rc;
+}
+
+struct sysctl_oid gBacklightDiagOid;
+int gBacklightDiagSysctlRegistered;
+
+int backlightDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    Lp8556DiagSnap snap = {};
+    const int rdrc = lp8556ReadDiag(&snap);
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             "st=%d rc=%d rdrc=%d reg=%02x/%02x/%02x/%02x cfg=%02x/%02x/%02x "
+             "init=%04x saved=%02x/%u lvl=%d/%u blk=%u/%u/%u slp=%u/%u "
+             "req=%d off=%d wake=%d ok=%d err=%d lerr=%x",
+             static_cast<int>(nt01_backlight_stats[0]),
+             static_cast<int>(nt01_backlight_stats[11]),
+             rdrc,
+             static_cast<unsigned>(snap.brt),
+             static_cast<unsigned>(snap.ctrl),
+             static_cast<unsigned>(snap.fault),
+             static_cast<unsigned>(snap.id),
+             static_cast<unsigned>(snap.cfg0),
+             static_cast<unsigned>(snap.cfg1),
+             static_cast<unsigned>(snap.cfg3),
+             static_cast<unsigned>(nt01_backlight_stats[4]) & 0xffffu,
+             static_cast<unsigned>(snap.savedCtrl),
+             static_cast<unsigned>(snap.ctrlKnown),
+             static_cast<int>(nt01_backlight_stats[2]),
+             static_cast<unsigned>(__atomic_load_n(&gAwakeLevel, __ATOMIC_RELAXED)),
+             __atomic_load_n(&gPanelBlanked, __ATOMIC_RELAXED) ? 1u : 0u,
+             __atomic_load_n(&gBacklightPhysOff, __ATOMIC_RELAXED) ? 1u : 0u,
+             static_cast<unsigned>(__atomic_load_n(&gWakeFramesRemaining, __ATOMIC_RELAXED)),
+             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_RELAXED) ? 1u : 0u,
+             static_cast<unsigned>(__atomic_load_n(&nt01_display_sleep_state, __ATOMIC_RELAXED)),
+             static_cast<int>(nt01_backlight_stats[1]),
+             static_cast<int>(nt01_backlight_stats[7]),
+             static_cast<int>(nt01_backlight_stats[9]),
+             static_cast<int>(nt01_backlight_stats[8]),
+             static_cast<int>(nt01_backlight_stats[5]),
+             static_cast<unsigned>(nt01_backlight_stats[6]));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+void registerBacklightDiagSysctl(void) {
+    if (gBacklightDiagSysctlRegistered) return;
+    gBacklightDiagSysctlRegistered = 1;
+    gBacklightDiagOid.oid_parent = &sysctl__kern_children;
+    gBacklightDiagOid.oid_number = OID_AUTO;
+    gBacklightDiagOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gBacklightDiagOid.oid_name = "nt01_backlight_diag";
+    gBacklightDiagOid.oid_handler = backlightDiagSysctl;
+    gBacklightDiagOid.oid_fmt = "A";
+    gBacklightDiagOid.oid_descr = "NT01 LP8556 read-only backlight register snapshot";
+    gBacklightDiagOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gBacklightDiagOid);
 }
 
 int lp8556ReadInitial(uint8_t *outBrt, uint8_t *outCtrl) {
@@ -636,6 +734,7 @@ extern "C" void nt01_backlight_probe(void) {
             return;
         }
     }
+    registerBacklightDiagSysctl();
     nt01_backlight_stats[0] = 1;
     thread_t thread = nullptr;
     if (kernel_thread_start(backlightWorker, nullptr, &thread) == KERN_SUCCESS) {

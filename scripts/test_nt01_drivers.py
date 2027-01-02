@@ -322,6 +322,15 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn('bool sheng_display_standby_wait_awake(void)', bl)
         self.assertIn('bool nt01_backlight_is_blanked(void)', bl)
         self.assertIn('kernel_thread_start(backlightWorker', bl)
+        self.assertIn('nt01_backlight_diag', bl)
+        self.assertIn('lp8556ReadDiag', bl)
+        self.assertIn('CTLFLAG_RD', bl)
+        self.assertIn('registerBacklightDiagSysctl', bl)
+        self.assertLess(bl.index('#include <sys/sysctl.h>'), bl.index('#include <kern/thread.h>'))
+        lp_hdr = (PKG / 'Nt01Lp8556.h').read_text(encoding='utf-8')
+        for reg_name in ('NT01_LP8556_REG_FAULT', 'NT01_LP8556_REG_ID',
+                         'NT01_LP8556_REG_EPROM_CFG1', 'NT01_LP8556_REG_EPROM_CFG3'):
+            self.assertIn(reg_name, lp_hdr)
 
         overlay_h = (PKG / 'Nt01DiagOverlay.h').read_text(encoding='utf-8')
         overlay_c = (PKG / 'Nt01DiagOverlay.c').read_text(encoding='utf-8')

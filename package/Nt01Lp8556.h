@@ -16,7 +16,11 @@
 
 #define NT01_LP8556_REG_BRIGHTNESS   0x00u  /* 8-bit brightness register (0x00..0xff) */
 #define NT01_LP8556_REG_DEV_CTRL     0x01u  /* DEVICE CTRL: bit 0 BL_CTL, bits 2:1 BRT_MODE */
+#define NT01_LP8556_REG_FAULT        0x02u  /* FAULT status register (read-only) */
+#define NT01_LP8556_REG_ID           0x03u  /* IDENT register (read-only) */
 #define NT01_LP8556_REG_EPROM_CFG0   0xa0u
+#define NT01_LP8556_REG_EPROM_CFG1   0xa1u
+#define NT01_LP8556_REG_EPROM_CFG3   0xa3u
 #define NT01_LP8556_MAX_12BIT        NT01_BACKLIGHT_MAX_LEVEL
 #define NT01_LP8556_DEV_BL_CTL       0x01u
 #define NT01_LP8556_DEV_BRT_MASK     0x06u
