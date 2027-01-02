@@ -30,6 +30,7 @@ typedef struct {
     unsigned commands, pops, polls, pending, delays;
     int analog;
     unsigned bank, codec_writes, switches, fail_write, no_switch, drop_restore;
+    unsigned bad_bank, restore_step, drop_master;
     uint32_t reply, regs[0x1300 / 4];
     uint8_t codec[0x3500], read_codec[0x3500];
 } MockBus;
@@ -176,7 +177,7 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
                 assert((val >> 20u) == 0x11u);
                 m->read_codec[reg] = 1;
                 m->reply = (((val >> 16u) & 0xfu) << 8u) |
-                           (reg == 0x44u ? m->bank << 6u : m->codec[reg]);
+                           (reg == 0x44u ? ((m->bank ^ m->bad_bank) << 6u) | 1u : m->codec[reg]);
                 ++m->commands;
                 m->pending = 1u;
                 return 0;
@@ -193,15 +194,35 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
             if (((val >> 16u) & 0xffu) == 0xffu) {
                 assert(reg == 0x60u || reg == 0x70u);
                 m->switches++;
-                if (!m->no_switch) m->bank = (reg >> 4u) & 1u;
+                const unsigned bank = (reg >> 4u) & 1u;
+                if (!m->no_switch && bank != m->bank) {
+                    const uint32_t frame = bank ? m->regs[0x105c / 4] : m->mcp_frame;
+                    assert((uint8_t)frame == (uint8_t)(val >> 24u));
+                    m->bank = bank;
+                }
             } else {
                 assert(((val >> 20u) & 0xfu) == 1u && ((val >> 16u) & 0xfu) < 15u);
                 ++m->codec_writes;
             }
             if (!(m->drop_restore && reg == 0x3022u && val >> 24u == 0x10u))
                 m->codec[reg] = (uint8_t)(val >> 24u);
-            return (m->fail_write && m->codec_writes == m->fail_write) ? -1 : 0;
+            if (m->fail_write && reg == m->fail_write) {
+                m->fail_write = 0;
+                return -1;
+            }
+            return 0;
         }
+        default: break;
+        }
+        static const uint32_t restore_order[] = {0x101c, 0x0500, 0x1048, 0x0018, 0x0314, 0x5004, 0x0004, 0x5060};
+        if (m->restore_step) {
+            assert(m->restore_step <= sizeof(restore_order) / sizeof(*restore_order));
+            assert(off == restore_order[m->restore_step - 1u]);
+            if (m->restore_step <= 6u) assert(m->comp_cfg == 3u && m->clk_ctrl == 1u);
+            ++m->restore_step;
+            if (m->drop_master && (off == 0x1048u || off == 0x0314u)) return 0;
+        }
+        switch (off) {
         case NT01_SWR_COLD_M_COMP_CFG: m->comp_cfg = val; return 0;
         case NT01_SWR_COLD_M_COMP_SW_RESET: return 0;
         case NT01_SWR_COLD_M_LINK_MANAGER_EE: m->link_mgr = val; return 0;
@@ -213,7 +234,9 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
             m->intr_cpu_en = val;
             if (val != 0u) m->irq_enabled_ever = 1;
             return 0;
-        case NT01_SWR_COLD_M_V2_INTR_CLEAR: return 0;
+        case NT01_SWR_COLD_M_V2_INTR_CLEAR:
+            if (m->analog && m->pops >= 6u) m->restore_step = 1u;
+            return 0;
         case NT01_SWR_COLD_M_V2_CLK_CTRL: m->clk_ctrl = val; return 0;
         default:
             if (m->analog && off < sizeof(m->regs) && nt01_swr_amic1_allows(w, off, 1)) {
@@ -275,7 +298,8 @@ static MockBus amic_bus(void)
     m.mcp_frame = 0x08u;  /* pre-cold state, separate from frame0 after startup */
     m.cmd_fifo_cfg = 7u;
     m.mcp_cfg = 0x1234u;
-    m.codec[0x60] = 0x0fu;
+    /* Deliberately independent of the master's post-startup 0x0f. */
+    m.codec[0x60] = 0x00u;
     m.codec[0x3022] = 0x10u;
     m.codec[0x3127] = 0x2cu;
     for (unsigned i = 0; i < 6u; ++i) m.codec[0x50u + i] = (uint8_t)(m.dev_id[1] >> (i * 8u));
@@ -288,32 +312,57 @@ static void test_amic1(void)
     assert(nt01_swr_amic1_allows(Nt01SwrColdMaster, NT01_SWR_CMD_WRITE, 1));
     assert(!nt01_swr_amic1_allows(Nt01SwrColdMaster, 0x1324u, 1));
     assert(!nt01_swr_amic1_allows(Nt01SwrColdLpi, 0x3000u, 1));
-    for (unsigned scenario = 0; scenario < 5u; ++scenario) {
+    enum { Ok, BadId, PartialWrite, BankTimeout, CodecRestore, BankMismatch, InactiveBusy, MasterRestore, StartBank1 };
+    for (unsigned scenario = Ok; scenario <= StartBank1; ++scenario) {
         MockBus m = amic_bus();
-        if (scenario == 1) m.codec[0x55] = 1;  /* direct ID mismatch: no codec writes */
-        if (scenario == 2) m.fail_write = 10; /* possibly-executed bias write */
-        if (scenario == 3) m.no_switch = 1;   /* FIFO drains but bank didn't change */
-        if (scenario == 4) m.drop_restore = 1;
+        if (scenario == BadId) m.codec[0x55] = 1;
+        if (scenario == PartialWrite) m.fail_write = 0x3022; /* possibly-executed bias write */
+        if (scenario == BankTimeout) m.no_switch = 1;   /* FIFO drains but bank didn't change */
+        if (scenario == CodecRestore) m.drop_restore = 1;
+        if (scenario == BankMismatch || scenario == MasterRestore) m.bad_bank = 1;
+        if (scenario == InactiveBusy) m.codec[0x130] = 3;
+        if (scenario == MasterRestore) m.drop_master = 1;
+        if (scenario == StartBank1) { m.bank = 1; m.regs[0x105c / 4] = 0x0fu; }
         const MockBus before = m;
         const Nt01SwrColdIo io = {&m, mock_read, mock_write, mock_delay, mock_sleep};
         Nt01SwrAmic1 mic = {0};
         const int rc = nt01_swr_amic1_on(&io, &mic);
-        if (scenario == 0 || scenario == 4) {
-            assert(!rc && mic.stage == 5 && !mic.restored && m.bank == 1 && m.switches == 1);
+        if (scenario == Ok || scenario == CodecRestore || scenario == StartBank1) {
+            assert(!rc && mic.stage == 5 && !mic.restored && m.bank != before.bank && m.switches == 1);
+        } else {
+            assert(rc < 0);
+        }
+        if (scenario == Ok || scenario == CodecRestore) {
             assert(m.codec[0x3022] == 0x5e && m.codec[0x3127] == 0x29 && m.codec[0x3410] == 5);
             assert(m.codec[0x3405] == 0x10 && m.codec[0x130] == 1 && m.codec[0x138] == 1);
             assert(m.regs[0x1264 / 4] == 0x01000001 && m.regs[0x1268 / 4] == 1);
             assert(m.regs[0x105c / 4] == 0x2010f);
-        } else {
-            assert(rc < 0);
-            if (scenario == 1) assert(!m.codec_writes && !m.switches);
         }
-        assert(nt01_swr_amic1_off(&io, &mic) == (scenario == 3 || scenario == 4 ? Nt01SwrColdRestoreFailed : 0));
-        assert(mic.restored == (scenario < 3u));
+        if (scenario == BadId || scenario == BankMismatch || scenario == InactiveBusy || scenario == MasterRestore)
+            assert(!m.codec_writes && !m.switches);
+        if (scenario == PartialWrite)
+            assert(mic.stage == 3 && mic.fault.sub == 0x25 && mic.fault.reg == 0x3022 && mic.fault.exp == 0x5e);
+        if (scenario == BankTimeout)
+            assert(mic.stage == 4 && mic.fault.reg == 0x104c && mic.fault.exp == 1 && mic.fault.got == 0);
+        if (scenario == BankMismatch || scenario == MasterRestore)
+            assert(mic.stage == 1 && mic.fault.reg == 0x44 && mic.fault.exp == 0 && mic.fault.got == 0x40);
+        if (scenario == InactiveBusy)
+            assert(mic.stage == 2 && mic.fault.reg == 0x130 && mic.fault.exp == 0 && mic.fault.got == 3);
+        const int restore_fails = scenario == BankTimeout || scenario == CodecRestore || scenario == MasterRestore;
+        assert(nt01_swr_amic1_off(&io, &mic) == (restore_fails ? Nt01SwrColdRestoreFailed : 0));
+        assert(mic.restored == !restore_fails && m.restore_step == 9u);
+        if (scenario == CodecRestore)
+            assert(mic.undo.sub == 5 && mic.undo.reg == 0x3022 && mic.undo.exp == 0x10 && mic.undo.got == 0x5e);
+        if (scenario == MasterRestore) {
+            assert(mic.undo.sub == 4 && mic.undo.reg == 0x1048 && mic.undo.exp == before.mcp_cfg);
+            assert(mic.undo.got == (before.mcp_cfg | (0x1fu << 17)) && mic.fault.reg == 0x44);
+        }
+        if (!restore_fails) assert(!mic.undo.sub);
         assert(!memcmp(m.regs, before.regs, sizeof(m.regs)));
-        if (scenario < 3u) assert(!memcmp(m.codec, before.codec, sizeof(m.codec)));
-        assert(!m.bank && m.mcp_frame == before.mcp_frame && m.mcp_cfg == before.mcp_cfg &&
-               m.cmd_fifo_cfg == before.cmd_fifo_cfg);
+        if (!restore_fails) assert(!memcmp(m.codec, before.codec, sizeof(m.codec)));
+        assert(m.bank == before.bank && m.mcp_frame == before.mcp_frame);
+        if (scenario != MasterRestore)
+            assert(m.mcp_cfg == before.mcp_cfg && m.cmd_fifo_cfg == before.cmd_fifo_cfg);
         assert_restored(&m);
     }
 }
@@ -485,7 +534,7 @@ int main(void)
 
     test_fifo();
     test_amic1();
-    puts("PASS AMIC1 SoundWire: 5 cases (success, identity mismatch, partial write, bank timeout, restore mismatch)");
+    puts("PASS AMIC1 SoundWire: 9 cases (both starting banks, startup faults, codec and master rollback)");
     printf("PASS test_nt01_swr_cold_c (cold enumeration, SCP FIFO, faults and rollback)\n");
     return 0;
 }

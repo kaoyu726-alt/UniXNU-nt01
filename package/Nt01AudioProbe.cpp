@@ -789,7 +789,8 @@ struct MicDiag {
     Nt01CapReport cap;
     Nt01CapPcm pcm;
     uint64_t id;
-    uint32_t coldStage, stage, fault;
+    uint32_t coldStage, stage;
+    Nt01SwrFault fault, undo;
     int rc;
 };
 Nt01SwrAmic1 gCapMic;
@@ -870,7 +871,7 @@ void stepCapture(uint32_t request, bool ready, bool idle, uint64_t epoch) {
     gCapPublished = gCapture.report;
     if (gCapture.report.analog)
         gMicPublished = {gCapture.report, gCapPcm, gCapMic.cold.scp_adr, gCapMic.cold.stage,
-                         gCapMic.stage, gCapMic.fault_reg, gCapMic.rc};
+                         gCapMic.stage, gCapMic.fault, gCapMic.undo, gCapMic.rc};
     IOLockUnlock(g.stateLock);
     // Fence diagnostics after an unresolved clock transaction. Playback is not fenced.
     if (!gCapture.report.active && !gCapture.report.clk.held && !gCapture.report.clk.pending)
@@ -2153,10 +2154,13 @@ int micDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     const unsigned complete = !c.active && !c.rc && c.done == NT01_CAP_PERIODS && p.samples == NT01_AR_RATE;
     char buf[512];
     const int len = snprintf(buf, sizeof(buf),
-        "scope=amic1 bob1=untouched run=%u active=%u intf=%u rc=%d clk_rc=%d cold=%u swr=%u/%d fault=%04x "
+        "scope=amic1 bob1=untouched run=%u active=%u intf=%u rc=%d clk_rc=%d cold=%u swr=%u/%d "
+        "fault=%04x sub=%02x exp=%08x got=%08x undo=%02x/%04x/%08x/%08x "
         "id=%012llx complete=%u restored=%u held=%x/%u pending=%08x blocked=%u "
         "samples=%u nonzero=%u min=%d max=%d peak=%u dc_mean=%s%u.%03u abs_mean=%u.%03u first4=%d,%d,%d,%d",
-        c.run, c.active, c.intf, c.rc, c.clk.rc, r.coldStage, r.stage, r.rc, r.fault,
+        c.run, c.active, c.intf, c.rc, c.clk.rc, r.coldStage, r.stage, r.rc,
+        r.fault.reg, unsigned(r.fault.sub), r.fault.exp, r.fault.got,
+        unsigned(r.undo.sub), r.undo.reg, r.undo.exp, r.undo.got,
         static_cast<unsigned long long>(r.id), complete, c.clk.restored, c.held, c.clk.held, c.clk.pending, c.blocked,
         p.samples, p.nonzero, p.min, p.max, p.peak, dc < 0 ? "-" : "", dcAbs / 1000u, dcAbs % 1000u,
         mean / 1000u, mean % 1000u, p.first4[0], p.first4[1], p.first4[2], p.first4[3]);

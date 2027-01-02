@@ -90,7 +90,22 @@ int nt01_swr_cold_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write
 typedef struct {
     const Nt01SwrColdIo *io;
     Nt01SwrColdReport *report;
+    Nt01SwrFault *fault;
 } ColdCtx;
+
+enum { FaultCodec = 5, FaultIdentity = 6, FaultRead = 0x10, FaultWrite = 0x20 };
+
+static int fault(ColdCtx *c, unsigned sub, uint32_t reg, uint32_t exp, uint32_t got)
+{
+    if (c->fault && !c->fault->sub)
+        *c->fault = (Nt01SwrFault){reg, exp, got, (uint8_t)sub};
+    return -1;
+}
+
+static int check(ColdCtx *c, unsigned sub, uint32_t reg, uint32_t exp, uint32_t got)
+{
+    return exp != got ? fault(c, sub, reg, exp, got) : 0;
+}
 
 static void record_io_err(ColdCtx *c, Nt01SwrColdWindow w, uint32_t off, int is_write)
 {
@@ -117,6 +132,16 @@ static int wr(ColdCtx *c, Nt01SwrColdWindow w, uint32_t off, uint32_t val)
         return -1;
     }
     return 0;
+}
+
+static int read_for_check(ColdCtx *c, Nt01SwrColdWindow w, uint32_t off, uint32_t *val, uint32_t exp)
+{
+    return rd(c, w, off, val) ? fault(c, (w + 1u) | FaultRead, off, exp, 0) : 0;
+}
+
+static int restore_write(ColdCtx *c, Nt01SwrColdWindow w, uint32_t off, uint32_t val)
+{
+    return wr(c, w, off, val) ? fault(c, (w + 1u) | FaultWrite, off, val, 0) : 0;
 }
 
 static int enum_read32(void *ctx, uint32_t offset, uint32_t *value)
@@ -185,43 +210,49 @@ static Nt01SwrColdResult cold_restore(ColdCtx *ctx)
             if (wr(ctx, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_INTR_CLEAR, 0xffffffffu)) restore_ok = 0;
         }
         if ((report->touched & TouchGpio)) {
-            if (wr(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_IO,
+            if (restore_write(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_IO,
                    report->saved_gpio[1] & NT01_SWR_COLD_GPIO_OUT_HIGH)) restore_ok = 0;
-            if (wr(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_CFG, report->saved_gpio[0])) restore_ok = 0;
+            if (restore_write(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_CFG, report->saved_gpio[0])) restore_ok = 0;
         }
         if ((report->touched & TouchMaster) && report->exact_master) {
-            for (unsigned i = 0; i < sizeof(cold_master_regs) / sizeof(*cold_master_regs); ++i) {
+            /* Clear W1C IRQs and restore configuration before disabling the link. */
+            if (restore_write(ctx, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_INTR_CLEAR, UINT32_MAX))
+                restore_ok = 0;
+            for (unsigned i = sizeof(cold_master_regs) / sizeof(*cold_master_regs); i-- > 0u;) {
                 uint32_t got;
-                if (wr(ctx, Nt01SwrColdMaster, cold_master_regs[i], report->saved_master[i]) ||
-                    rd(ctx, Nt01SwrColdMaster, cold_master_regs[i], &got) || got != report->saved_master[i])
+                const uint32_t reg = cold_master_regs[i], exp = report->saved_master[i];
+                if (restore_write(ctx, Nt01SwrColdMaster, reg, exp) ||
+                    read_for_check(ctx, Nt01SwrColdMaster, reg, &got, exp) ||
+                    check(ctx, Nt01SwrColdMaster + 1u, reg, exp, got))
                     restore_ok = 0;
             }
-            if (wr(ctx, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_INTR_CLEAR, 0xffffffffu)) restore_ok = 0;
         }
         if ((report->touched & TouchVa)) {
             for (int i = 3; i >= 0; --i) {
-                if (wr(ctx, Nt01SwrColdVaMacro, kVaOffsets[i], report->saved_va[i])) restore_ok = 0;
+                if (restore_write(ctx, Nt01SwrColdVaMacro, kVaOffsets[i], report->saved_va[i])) restore_ok = 0;
             }
         }
         if ((report->touched & TouchLpi)) {
             for (int i = 3; i >= 0; --i) {
-                if (wr(ctx, Nt01SwrColdLpi, kLpiOffsets[i], report->saved_lpi[i])) restore_ok = 0;
+                if (restore_write(ctx, Nt01SwrColdLpi, kLpiOffsets[i], report->saved_lpi[i])) restore_ok = 0;
             }
         }
 
         if ((report->touched & TouchGpio)) {
             uint32_t gcfg = 0u, gio = 0u;
-            if (rd(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_CFG, &gcfg) ||
-                rd(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_IO, &gio) ||
-                gcfg != report->saved_gpio[0] ||
-                (gio & NT01_SWR_COLD_GPIO_OUT_HIGH) != (report->saved_gpio[1] & NT01_SWR_COLD_GPIO_OUT_HIGH)) {
+            const uint32_t exp_io = report->saved_gpio[1] & NT01_SWR_COLD_GPIO_OUT_HIGH;
+            if (read_for_check(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_CFG, &gcfg, report->saved_gpio[0]) ||
+                read_for_check(ctx, Nt01SwrColdGpio107, NT01_SWR_COLD_GPIO_IO, &gio, exp_io) ||
+                check(ctx, Nt01SwrColdGpio107 + 1u, NT01_SWR_COLD_GPIO_CFG, report->saved_gpio[0], gcfg) ||
+                check(ctx, Nt01SwrColdGpio107 + 1u, NT01_SWR_COLD_GPIO_IO, exp_io, gio & NT01_SWR_COLD_GPIO_OUT_HIGH)) {
                 restore_ok = 0;
             }
         }
         if ((report->touched & TouchVa)) {
             for (unsigned i = 0; i < 4u; ++i) {
                 uint32_t v = 0u;
-                if (rd(ctx, Nt01SwrColdVaMacro, kVaOffsets[i], &v) || v != report->saved_va[i]) {
+                if (read_for_check(ctx, Nt01SwrColdVaMacro, kVaOffsets[i], &v, report->saved_va[i]) ||
+                    check(ctx, Nt01SwrColdVaMacro + 1u, kVaOffsets[i], report->saved_va[i], v)) {
                     restore_ok = 0;
                 }
             }
@@ -229,7 +260,8 @@ static Nt01SwrColdResult cold_restore(ColdCtx *ctx)
         if ((report->touched & TouchLpi)) {
             for (unsigned i = 0; i < 4u; ++i) {
                 uint32_t v = 0u;
-                if (rd(ctx, Nt01SwrColdLpi, kLpiOffsets[i], &v) || v != report->saved_lpi[i]) {
+                if (read_for_check(ctx, Nt01SwrColdLpi, kLpiOffsets[i], &v, report->saved_lpi[i]) ||
+                    check(ctx, Nt01SwrColdLpi + 1u, kLpiOffsets[i], report->saved_lpi[i], v)) {
                     restore_ok = 0;
                 }
             }
@@ -253,7 +285,7 @@ static Nt01SwrColdResult cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *re
         return Nt01SwrColdInvalid;
     }
 
-    ColdCtx ctx = { io, report };
+    ColdCtx ctx = { io, report, 0 };
     Nt01SwrColdResult rc = Nt01SwrColdOk;
 
     /* A. Save original GPIO107, LPI (0/1/2/14) and VA macro state (read-only). */
@@ -458,6 +490,7 @@ Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdRepo
 enum { MicBiasCharge = 0, MicBias = 8, MicHpf = 10, MicRate = 12, MicHostDiv = 14,
        MicSlaveCh = 19, MicMasterCh = 20, MicFrame = Nt01SwrAmicRegs - 1u,
        MicScpStatus = 0x0044, MicScpFrame = 0x0060,
+       MicMasterBankMask = 1u, MicScpBankShift = 6u, MicScpBankMask = 1u << MicScpBankShift,
        MicFrameConfig = 0x0002010fu };
 
 /* Stock DTBO[16]: ADC1 uses slave port index 0 (DPN1), master port 2, channel 1.
@@ -521,65 +554,76 @@ static int mic_submit(void *ctx, uint32_t off, uint32_t value)
 static int mic_link(ColdCtx *c)
 {
     uint32_t link, slv;
-    return !rd(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_LINK_STATUS, &link) && (link & LinkActiveBit) &&
-           !rd(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_SLV_STATUS, &slv) && (slv & 0xffffffu) == 4u;
+    return read_for_check(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_V2_LINK_STATUS, &link, LinkActiveBit) ||
+           check(c, Nt01SwrColdMaster + 1u, NT01_SWR_COLD_M_V2_LINK_STATUS, LinkActiveBit, link & LinkActiveBit) ||
+           read_for_check(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_SLV_STATUS, &slv, 4u) ||
+           check(c, Nt01SwrColdMaster + 1u, NT01_SWR_COLD_M_MCP_SLV_STATUS, 4u, slv & 0xffffffu);
 }
 
 static int mic_byte(ColdCtx *c, Nt01SwrAmic1 *m, uint16_t off, int write, uint8_t *v)
 {
-    if (!mic_link(c)) return -1;
+    if (mic_link(c)) return -1;
     const Nt01SwrCmdIo io = { c, enum_read32, mic_submit, cmd_delay };
+    const uint32_t exp = write ? *v : 0u;
     m->cmd_id = (uint8_t)(m->cmd_id % 14u + 1u);
     c->report->cmd_result = nt01_swr_cmd_byte(&io, &c->report->cmd, 1u, m->cmd_id, off, write, v);
-    return c->report->cmd_result != Nt01SwrCmdOk;
+    return c->report->cmd_result == Nt01SwrCmdOk ? 0 :
+        fault(c, FaultCodec | (write ? FaultWrite : FaultRead), off, exp, (uint32_t)c->report->cmd_result);
+}
+
+static uint16_t mic_reg(unsigned i, unsigned bank)
+{
+    return (uint16_t)(amic_regs[i].reg + bank * amic_regs[i].stride);
 }
 
 static int mic_access(ColdCtx *c, Nt01SwrAmic1 *m, unsigned i, unsigned bank, int write, uint32_t *v)
 {
-    const uint16_t off = (uint16_t)(amic_regs[i].reg + bank * amic_regs[i].stride);
-    int rc;
+    const uint16_t off = mic_reg(i, bank);
     if (amic_regs[i].master) {
-        rc = write ? c->io->write32(c->io->ctx, Nt01SwrColdMaster, off, *v) :
-                     c->io->read32(c->io->ctx, Nt01SwrColdMaster, off, v);
-    } else {
-        uint8_t byte = write ? (uint8_t)*v : 0u;
-        rc = mic_byte(c, m, off, write, &byte);
-        if (!rc && !write) *v = byte;
+        const int rc = write ? c->io->write32(c->io->ctx, Nt01SwrColdMaster, off, *v) :
+                               c->io->read32(c->io->ctx, Nt01SwrColdMaster, off, v);
+        return rc ? fault(c, (Nt01SwrColdMaster + 1u) | (write ? FaultWrite : FaultRead),
+                          off, write ? *v : 0u, 0) : 0;
     }
-    if (rc && !m->fault_reg) m->fault_reg = off;
+    uint8_t byte = write ? (uint8_t)*v : 0u;
+    const int rc = mic_byte(c, m, off, write, &byte);
+    if (!rc && !write) *v = byte;
     return rc;
 }
 
 static int mic_write(ColdCtx *c, Nt01SwrAmic1 *m, unsigned i, unsigned bank, uint32_t want)
 {
     uint32_t got = want;
-    if (!mic_access(c, m, i, bank, 1, &got) && !mic_access(c, m, i, bank, 0, &got) && got == want)
-        return 0;
-    if (!m->fault_reg) m->fault_reg = amic_regs[i].reg + bank * amic_regs[i].stride;
-    return -1;
+    return mic_access(c, m, i, bank, 1, &got) || mic_access(c, m, i, bank, 0, &got) ||
+           check(c, amic_regs[i].master ? Nt01SwrColdMaster + 1u : FaultCodec, mic_reg(i, bank), want, got);
 }
 
 static int mic_select_bank(ColdCtx *c, Nt01SwrAmic1 *m, unsigned bank, uint8_t frame)
 {
     const Nt01SwrCmdIo io = { c, enum_read32, mic_submit, cmd_delay };
-    if (!mic_link(c)) return -1;
+    const uint16_t reg = (uint16_t)(MicScpFrame + bank * 0x10u);
+    if (mic_link(c)) return -1;
     c->report->cmd_result = nt01_swr_cmd_bank(&io, &c->report->cmd, bank, frame);
-    if (c->report->cmd_result == Nt01SwrCmdOk) {
-        for (unsigned i = 0; i < 20u; ++i) {
-            uint32_t master;
+    if (c->report->cmd_result != Nt01SwrCmdOk)
+        return fault(c, FaultCodec | FaultWrite, reg, frame, (uint32_t)c->report->cmd_result);
+    Nt01SwrFault last;
+    for (unsigned i = 0; i < 20u; ++i) {
+        uint32_t master;
+        if (read_for_check(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &master, bank)) return -1;
+        last = (Nt01SwrFault){NT01_SWR_COLD_M_MCP_STATUS, bank, master & MicMasterBankMask, Nt01SwrColdMaster + 1u};
+        if (last.got == bank) {
             uint8_t slave, got;
-            if (rd(c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &master)) break;
-            if ((master & 1u) == bank) {
-                if (mic_byte(c, m, MicScpStatus, 0, &slave)) break;
-                if (((slave >> 6u) & 1u) == bank &&
-                    !mic_byte(c, m, (uint16_t)(MicScpFrame + bank * 0x10u), 0, &got) && got == frame)
-                    return 0;
+            if (mic_byte(c, m, MicScpStatus, 0, &slave)) return -1;
+            last = (Nt01SwrFault){MicScpStatus, bank << MicScpBankShift, slave & MicScpBankMask, FaultCodec};
+            if (last.got == last.exp) {
+                if (mic_byte(c, m, reg, 0, &got)) return -1;
+                if (got == frame) return 0;
+                last = (Nt01SwrFault){reg, frame, got, FaultCodec};
             }
-            c->io->sleep_ms(c->io->ctx, 1u);
         }
+        c->io->sleep_ms(c->io->ctx, 1u);
     }
-    if (!m->fault_reg) m->fault_reg = MicScpFrame + bank * 0x10u;
-    return -1;
+    return fault(c, last.sub, last.reg, last.exp, last.got);
 }
 
 int nt01_swr_amic1_on(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
@@ -588,29 +632,39 @@ int nt01_swr_amic1_on(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
     *m = (Nt01SwrAmic1){0};
     m->rc = cold_run(io, &m->cold, 1, 1);
     if (m->rc) return m->rc;
-    ColdCtx c = {io, &m->cold};
+    ColdCtx c = {io, &m->cold, &m->fault};
     m->stage = 1u;
     m->rc = Nt01SwrColdTxUnconfirmed;
-    if (m->cold.tx.device_num != 1u || m->cold.scp_count != 6u ||
-        m->cold.scp_adr != nt01_mic_board.tx_adr) return m->rc;
+    if (check(&c, FaultIdentity, 0x46u, 1u, m->cold.tx.device_num) ||
+        check(&c, FaultIdentity, 0x50u, 6u, m->cold.scp_count) ||
+        check(&c, FaultCodec, 0x50u, (uint32_t)nt01_mic_board.tx_adr, (uint32_t)m->cold.scp_adr) ||
+        check(&c, FaultCodec, 0x54u, (uint32_t)(nt01_mic_board.tx_adr >> 32u), (uint32_t)(m->cold.scp_adr >> 32u)))
+        return m->rc;
     m->cmd_id = 6u;
-    uint32_t status, old_master, old_slave, old_frame;
+    uint32_t status, old_master, old_slave;
     uint8_t slave;
-    if (rd(&c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &status) ||
-        mic_byte(&c, m, MicScpStatus, 0, &slave) || (status & 1u) != ((slave >> 6u) & 1u)) return m->rc;
-    m->bank = (uint8_t)(status & 1u);
+    if (read_for_check(&c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &status, 0u) ||
+        mic_byte(&c, m, MicScpStatus, 0, &slave) ||
+        check(&c, FaultCodec, MicScpStatus, (status & MicMasterBankMask) << MicScpBankShift, slave & MicScpBankMask))
+        return m->rc;
+    m->bank = (uint8_t)(status & MicMasterBankMask);
     const unsigned bank = m->bank ^ 1u;
+    /* The codec still has reset frame values until the first broadcast. */
     if (mic_byte(&c, m, MicScpFrame, 0, &m->frame[0]) ||
         mic_byte(&c, m, MicScpFrame + 0x10u, 0, &m->frame[1]) ||
-        mic_access(&c, m, MicFrame, m->bank, 0, &old_frame) || (uint8_t)old_frame != m->frame[m->bank] ||
-        mic_access(&c, m, MicMasterCh, m->bank, 0, &old_master) || (old_master >> 24u) ||
-        mic_access(&c, m, MicSlaveCh, m->bank, 0, &old_slave) || old_slave) return m->rc;
+        mic_access(&c, m, MicFrame, m->bank, 0, &m->master_frame) ||
+        mic_access(&c, m, MicMasterCh, m->bank, 0, &old_master) ||
+        check(&c, Nt01SwrColdMaster + 1u, mic_reg(MicMasterCh, m->bank), 0, old_master & 0xff000000u) ||
+        mic_access(&c, m, MicSlaveCh, m->bank, 0, &old_slave) ||
+        check(&c, FaultCodec, mic_reg(MicSlaveCh, m->bank), 0, old_slave)) return m->rc;
 
     m->stage = 2u;
     m->rc = Nt01SwrColdCommandFailed;
     for (unsigned i = 0; i < Nt01SwrAmicRegs; ++i)
         if (mic_access(&c, m, i, bank, 0, &m->saved[i])) return m->rc;
-    if ((m->saved[MicMasterCh] >> 24u) || m->saved[MicSlaveCh] || (m->saved[MicBias] & 0xc0u))
+    if (check(&c, Nt01SwrColdMaster + 1u, mic_reg(MicMasterCh, bank), 0, m->saved[MicMasterCh] & 0xff000000u) ||
+        check(&c, FaultCodec, mic_reg(MicSlaveCh, bank), 0, m->saved[MicSlaveCh]) ||
+        check(&c, FaultCodec, mic_reg(MicBias, bank), 0, m->saved[MicBias] & 0xc0u))
         return (m->rc = Nt01SwrColdAlreadyActive);
 
     m->stage = 3u;
@@ -637,10 +691,23 @@ int nt01_swr_amic1_on(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
 int nt01_swr_amic1_off(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
 {
     if (!io || !m) return Nt01SwrColdInvalid;
-    ColdCtx c = {io, &m->cold};
+    ColdCtx c = {io, &m->cold, &m->undo};
     const unsigned bank = m->bank ^ 1u;
     int ok = 1;
-    if (m->bank_attempted && mic_select_bank(&c, m, m->bank, m->frame[m->bank])) ok = 0;
+    int adjusted_frame = 0;
+    if (m->bank_attempted) {
+        const uint32_t frame = (m->master_frame & ~0xffu) | m->frame[m->bank];
+        if (frame != m->master_frame) {
+            uint32_t status;
+            if (read_for_check(&c, Nt01SwrColdMaster, NT01_SWR_COLD_M_MCP_STATUS, &status, bank)) ok = 0;
+            else if ((status & MicMasterBankMask) == bank) {
+                /* Match the codec's saved geometry before selecting the original bank. */
+                adjusted_frame = 1;
+                if (mic_write(&c, m, MicFrame, m->bank, frame)) ok = 0;
+            }
+        }
+        if (mic_select_bank(&c, m, m->bank, m->frame[m->bank])) ok = 0;
+    }
     for (unsigned i = Nt01SwrAmicRegs; i-- > 0u;)
         if ((m->attempted & (1u << i)) && mic_write(&c, m, i, bank, m->saved[i])) ok = 0;
 
@@ -652,6 +719,8 @@ int nt01_swr_amic1_off(const Nt01SwrColdIo *io, Nt01SwrAmic1 *m)
             mic_select_bank(&c, m, bank, m->frame[bank])) ok = 0;
         if (mic_select_bank(&c, m, m->bank, m->frame[m->bank]) || mic_write(&c, m, MicFrame, bank, old)) ok = 0;
     }
+    /* Bank 0 is covered by the exact cold snapshot below. */
+    if (adjusted_frame && m->bank && mic_write(&c, m, MicFrame, m->bank, m->master_frame)) ok = 0;
     if (cold_restore(&c)) ok = 0;
     m->restored = (uint8_t)ok;
     return ok ? Nt01SwrColdOk : Nt01SwrColdRestoreFailed;

@@ -25,21 +25,21 @@ int main(void)
     assert(boot.cfg9e == 0x22u && boot.cfg9 == 0x80u && boot.cfg0 == 0xffu && boot.cfg1 == 0x4fu);
     assert(boot.cfg2 == 0x28u && boot.cfg3 == 0x02u && boot.cfg5 == 0x04u && boot.led_en == 0x1fu);
     assert(nt01_lp8556_dev_ctrl_for_level(0x01u, 0u) == 0x80u);
-    assert(nt01_lp8556_dev_ctrl_for_level(0x01u, 2048u) == 0x87u);
+    assert(nt01_lp8556_dev_ctrl_for_level(0x01u, 2048u) == 0x85u);
     assert(nt01_lp8556_dev_ctrl_for_level(0x07u, 0u) == 0x86u);
-    assert(nt01_lp8556_dev_ctrl_for_level(0x86u, 1638u) == 0x87u);
+    assert(nt01_lp8556_dev_ctrl_for_level(0x86u, 1638u) == 0x85u);
     assert(nt01_lp8556_dev_ctrl_for_level(0x81u, 0u) == 0x80u);
-    assert(nt01_lp8556_dev_ctrl_for_level(0x81u, 2048u) == 0x87u);
+    assert(nt01_lp8556_dev_ctrl_for_level(0x81u, 2048u) == 0x85u);
     assert(nt01_lp8556_dev_ctrl_for_level(0x85u, 2048u) == 0x85u);
     assert(nt01_lp8556_dev_ctrl_for_level(0x87u, 0u) == 0x86u);
-    assert(nt01_lp8556_dev_ctrl_for_level(0x07u, 1638u) == 0x87u);
+    assert(nt01_lp8556_dev_ctrl_for_level(0x07u, 1638u) == 0x85u);
+    assert(nt01_lp8556_dev_ctrl_for_level(0x87u, 1638u) == 0x85u);
     for (unsigned ctrl = 0u; ctrl < 256u; ++ctrl) {
         const uint8_t prev = (uint8_t)ctrl;
         const uint8_t off = nt01_lp8556_dev_ctrl_for_level(prev, 0u);
         const uint8_t on = nt01_lp8556_dev_ctrl_for_level(prev, 1u);
         assert(off == ((ctrl | 0x80u) & ~1u));
-        assert((on & 0xf9u) == ((ctrl & 0x78u) | 0x81u));
-        assert((on & 0x06u) == ((ctrl & 0x04u) ? (ctrl & 0x06u) : 0x06u));
+        assert(on == ((ctrl & 0x78u) | 0x85u));
         assert(!nt01_lp8556_needs_wake_restore(prev, 0u));
         assert(nt01_lp8556_needs_wake_restore(prev, 1u) == ((ctrl & 1u) == 0u));
     }

@@ -187,8 +187,12 @@ class TestNt01Drivers(unittest.TestCase):
         self.assertIn('NT01_LP8556_REG_BRIGHTNESS   0x00u', text)
         self.assertIn('NT01_LP8556_REG_DEV_CTRL     0x01u', text)
         self.assertRegex(text, r'#define NT01_LP8556_DEV_FAST\s+0x80u')
+        self.assertRegex(text, r'#define NT01_LP8556_DEV_BRT_REG\s+0x04u')
         self.assertIn('nt01_lp8556_level_to_8bit', text)
-        self.assertIn('nt01_lp8556_dev_ctrl_for_level', text)
+        ctrl = text.split('nt01_lp8556_dev_ctrl_for_level', 1)[1].split('/* Convert signed', 1)[0]
+        self.assertIn('~NT01_LP8556_DEV_BRT_MASK', ctrl)
+        self.assertIn('NT01_LP8556_DEV_BRT_REG | NT01_LP8556_DEV_BL_CTL', ctrl)
+        self.assertNotIn('NT01_LP8556_DEV_BRT_COMBINED', ctrl)
         self.assertNotIn('NT01_LP8556_REG_BRT_HIGH', text)
 
         def level_to_8bit(level: int) -> int:
@@ -201,20 +205,19 @@ class TestNt01Drivers(unittest.TestCase):
         def dev_ctrl(saved: int, level: int) -> int:
             if level == 0:
                 return (saved | 0x80) & ~0x01
-            if (saved & 0x04) == 0:
-                return ((saved | 0x80) & ~0x07) | 0x07
-            return saved | 0x81
+            return (saved & 0x78) | 0x85
 
         self.assertEqual(level_to_8bit(0), 0)
         self.assertEqual(level_to_8bit(1), 1)
         self.assertEqual(level_to_8bit(4095), 255)
         self.assertEqual(level_to_8bit(9999), 255)
         self.assertEqual(dev_ctrl(0x01, 0), 0x80)
-        self.assertEqual(dev_ctrl(0x01, 2048), 0x87)
+        self.assertEqual(dev_ctrl(0x01, 2048), 0x85)
         self.assertEqual(dev_ctrl(0x07, 0), 0x86)
-        self.assertEqual(dev_ctrl(0x86, 1638), 0x87)
+        self.assertEqual(dev_ctrl(0x86, 1638), 0x85)
+        self.assertEqual(dev_ctrl(0x87, 1638), 0x85)
         self.assertEqual(dev_ctrl(0x81, 0), 0x80)
-        self.assertEqual(dev_ctrl(0x81, 2048), 0x87)
+        self.assertEqual(dev_ctrl(0x81, 2048), 0x85)
         self.assertEqual(dev_ctrl(0x85, 2048), 0x85)
 
     def test_lp8556_wake_restore_and_gop_blank_invalidation(self) -> None:

@@ -63,19 +63,14 @@ static inline int nt01_lp8556_needs_wake_restore(uint8_t prev_ctrl, uint32_t lev
     return level > 0u && (prev_ctrl & NT01_LP8556_DEV_BL_CTL) == 0u;
 }
 
-/* Keep FAST set to prevent EPROM reload and preserve config bits [6:3].
- * If firmware left BRT_MODE in PWM-only (00) or PWM+shaper (01), upgrade to
- * combined PWM*I2C (11) when level > 0 so the panel's existing DCS PWM stays active
- * while register 0x00 scales brightness cleanly from 1..255. */
+/* Keep FAST set to prevent EPROM reload; ignore external PWM when lit. */
 static inline uint8_t nt01_lp8556_dev_ctrl_for_level(uint8_t saved_ctrl, uint32_t level) {
     const uint8_t fast_ctrl = (uint8_t)(saved_ctrl | NT01_LP8556_DEV_FAST);
     if (level == 0u) {
         return (uint8_t)(fast_ctrl & (uint8_t)~NT01_LP8556_DEV_BL_CTL);
     }
-    if ((saved_ctrl & NT01_LP8556_DEV_BRT_REG) == 0u) {
-        return (uint8_t)((fast_ctrl & (uint8_t)~0x07u) | NT01_LP8556_DEV_BRT_COMBINED | NT01_LP8556_DEV_BL_CTL);
-    }
-    return (uint8_t)(fast_ctrl | NT01_LP8556_DEV_BL_CTL);
+    return (uint8_t)((fast_ctrl & (uint8_t)~NT01_LP8556_DEV_BRT_MASK) |
+                     NT01_LP8556_DEV_BRT_REG | NT01_LP8556_DEV_BL_CTL);
 }
 
 /* Convert signed 16.16 nits (0..500 nits) to logical 12-bit code (0..4095). */
