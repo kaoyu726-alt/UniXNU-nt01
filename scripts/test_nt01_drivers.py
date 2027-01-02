@@ -833,7 +833,7 @@ class TestNt01Drivers(unittest.TestCase):
         src = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
         for name in ('nt01_cap_test', 'nt01_cap_diag'):
             self.assertIn('"' + name + '"', src)
-        self.assertIn('if (val != 3 && val != 4 && val != 10 && val != 13 && val != 14) return EINVAL;', src)
+        self.assertIn('if (val != 3 && val != 4 && val != 10 && val != 13 && val != 14 && val != 24) return EINVAL;', src)
         self.assertNotIn('CTLFLAG_ANYBODY', src)
         self.assertIn('NT01_CAP_BASE == ((kAudioIova | (1ULL << 32u)) + kDmaBytes)', src)
         self.assertIn('g.captureDesc->getPhysicalSegment', src)
@@ -860,6 +860,18 @@ class TestNt01Drivers(unittest.TestCase):
             self.assertNotIn(forbidden, clocks)
         self.assertIn('dc civac, %0', src)
         self.assertIn('if (gCapture.report.active) sleepMs = 1u;', src)
+
+    def test_amic1_mode_gates_waveform_and_releases_prm_last(self):
+        audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')
+        sync = audio[audio.index('int captureSync('):audio.index('bool captureReply(')]
+        self.assertLess(sync.index('if (gCapture.report.analog)'), sync.index('nt01_cap_pcm_period('))
+        self.assertLess(sync.index('nt01_cap_pcm_period('), sync.rindex('bzero(base, bytes)'))
+        clock = audio[audio.index('int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report) {'):
+                      audio.index('void updatePrmReport(')]
+        self.assertLess(clock.index('captureMicOn(epoch)'), clock.index('nt01_cap_clock_mic_on('))
+        self.assertLess(clock.index('nt01_cap_clock_off('), clock.index('captureMicOff(true)'))
+        self.assertLess(clock.index('captureMicOff(true)'), clock.index('nt01_prm_step('))
+        self.assertIn('"AMIC1 waveform and rollback results",\n                      CTLTYPE_STRING | CTLFLAG_RD', audio)
 
     def test_swr_cold_probe_is_opt_in_and_reversible(self):
         audio = (PKG / 'Nt01AudioProbe.cpp').read_text(encoding='utf-8')

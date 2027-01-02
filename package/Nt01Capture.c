@@ -49,8 +49,9 @@ void nt01_cap_begin(Nt01Capture *c, const Nt01CapIo *io, uint64_t now, uint64_t 
         .speaker_handle = speaker_handle };
     c->report.run = run;
     c->report.tx_probe = mode == 10u;
-    c->report.clocked = c->report.tx_probe || mode == 13u || mode == 14u;
-    c->report.intf = c->report.clocked ? mode - 10u : mode;
+    c->report.analog = mode == 24u;
+    c->report.clocked = c->report.tx_probe || mode == 13u || mode == 14u || c->report.analog;
+    c->report.intf = c->report.analog ? 4u : c->report.clocked ? mode - 10u : mode;
     if (!ready || !io || !(epoch & 1u) ||
         (!c->report.tx_probe && (!io->send || !io->sync || !speaker_handle ||
                                  (c->report.intf != 3u && c->report.intf != 4u))) ||
@@ -61,6 +62,23 @@ void nt01_cap_begin(Nt01Capture *c, const Nt01CapIo *io, uint64_t now, uint64_t 
     c->io = *io;
     c->report.active = 1u;
     c->report.stage = c->report.clocked ? CapClockOn : CapOpenMic;
+}
+
+void nt01_cap_pcm_period(Nt01CapPcm *s, const uint8_t *p, int first)
+{
+    for (unsigned i = 0; i < NT01_AR_CAPTURE_PERIOD_BYTES / 2u; ++i, p += 2u) {
+        const int32_t u = (int32_t)p[0] | ((int32_t)p[1] << 8);
+        const int32_t v = u >= 32768 ? u - 65536 : u;
+        const uint32_t abs = (uint32_t)(v < 0 ? -v : v);
+        if (!s->samples || v < s->min) s->min = v;
+        if (!s->samples || v > s->max) s->max = v;
+        if (abs > s->peak) s->peak = abs;
+        s->nonzero += v != 0;
+        s->sum += v;
+        s->abs_sum += abs;
+        s->samples++;
+        if (first && i < 4u) s->first4[i] = v;
+    }
 }
 
 /* Only advance the ownership flags following an ACK. If a command times out,
@@ -336,7 +354,8 @@ static const struct {
     {Nt01CapTx, 0x400u, 0x3fu, 0x34u, 0x20u}, /* DEC0: clock, mute, 48 kHz */
 };
 
-enum { VaFsIndex = 1u, VaFsClear = 2u, VaClockRegs = 3u, ClockReadbackTries = 3u };
+enum { VaFsIndex = 1u, VaFsClear = 2u, VaClockRegs = 3u, ClockReadbackTries = 3u,
+       DecCtl = Nt01CapClockRegs - 1u, DecMute = 0x10u, DecClock = 0x20u };
 
 static int clock_fail(Nt01CapClock *c, uint32_t phase, unsigned i, uint32_t exp, uint32_t got, int rc)
 {
@@ -366,22 +385,23 @@ static int sample_tx(Nt01CapClock *c, const Nt01CapClockIo *io, int after)
     return 0;
 }
 
-static int clock_on(Nt01CapClock *c, const Nt01CapClockIo *io, int probe)
+static int clock_on(Nt01CapClock *c, const Nt01CapClockIo *io, unsigned first, int probe)
 {
     if (!c || !io || !io->read || !io->write || c->attempted) return CapRegInvalid;
     *c = (Nt01CapClock){ .io = *io };
     const unsigned count = probe ? VaClockRegs : Nt01CapClockRegs;
     /* Check all ownership guards before changing any registers. */
-    for (unsigned i = 0u; i < count; ++i) {
+    for (unsigned i = first; i < count; ++i) {
         const uint32_t busy = cap_clock_regs[i].busy;
         if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &c->saved[i]))
             return clock_fail(c, CapClkSnapshotRead, i, UINT32_MAX, UINT32_MAX, CapRegIo);
         if (c->saved[i] & busy)
             return clock_fail(c, CapClkBusy, i, c->saved[i] & ~busy, c->saved[i], CapRegBusy);
     }
+    c->first = first;
     c->saved_count = count;
     if (probe && sample_tx(c, io, 0)) return CapRegIo;
-    for (unsigned i = 0u; i < count; ++i) {
+    for (unsigned i = first; i < count; ++i) {
         const unsigned macro = cap_clock_regs[i].macro;
         const uint32_t off = cap_clock_regs[i].offset;
         const uint32_t value = (c->saved[i] & ~cap_clock_regs[i].mask) | cap_clock_regs[i].value;
@@ -393,6 +413,8 @@ static int clock_on(Nt01CapClock *c, const Nt01CapClockIo *io, int probe)
         const int pulse = i == VaFsIndex;
         if (!pulse && value == check) continue; /* No write, no register ownership. */
         c->attempted |= 1u << i; /* Include an ambiguous failed write in the unwind. */
+        if (first && i == DecCtl && !(check & DecMute) && io->write(io->ctx, macro, off, check | DecMute))
+            return clock_fail(c, CapClkWrite, i, check | DecMute, UINT32_MAX, CapRegIo);
         if (pulse && io->write(io->ctx, macro, off, value | VaFsClear))
             return clock_fail(c, CapClkWrite, i, value | VaFsClear, UINT32_MAX, CapRegIo);
         if (io->write(io->ctx, macro, off, value))
@@ -405,7 +427,8 @@ static int clock_on(Nt01CapClock *c, const Nt01CapClockIo *io, int probe)
                 return clock_fail(c, CapClkPostWrite, i, value, UINT32_MAX, CapRegIo);
             if (check == value) break;
             if (n + 1u == ClockReadbackTries ||
-                (check != c->saved[i] && (!pulse || check != (value | VaFsClear))))
+                (check != c->saved[i] && (!pulse || check != (value | VaFsClear)) &&
+                 !(first && i == DecCtl && check == (c->saved[i] | DecMute))))
                 return clock_fail(c, CapClkPostWrite, i, value, check, CapRegIo);
         }
     }
@@ -414,12 +437,34 @@ static int clock_on(Nt01CapClock *c, const Nt01CapClockIo *io, int probe)
 
 int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io)
 {
-    return clock_on(c, io, 0);
+    return clock_on(c, io, 0u, 0);
 }
 
 int nt01_cap_clock_probe(Nt01CapClock *c, const Nt01CapClockIo *io)
 {
-    return clock_on(c, io, 1);
+    return clock_on(c, io, 0u, 1);
+}
+
+int nt01_cap_clock_mic_on(Nt01CapClock *c, const Nt01CapClockIo *io)
+{
+    /* lpass-tx-macro.c reset defaults: HPF field (CFG0[6:5]) 0, VOL_CTL +0x40c 0 dB.
+     * Preserve both fields; the diagnostic does not provide gain/HPF controls. */
+    return clock_on(c, io, VaClockRegs, 0);
+}
+
+int nt01_cap_clock_mic_unmute(Nt01CapClock *c)
+{
+    if (!c || c->first != VaClockRegs || !(c->attempted & (1u << DecCtl))) return CapRegInvalid;
+    const uint32_t off = cap_clock_regs[DecCtl].offset;
+    const uint32_t want = (c->saved[DecCtl] & ~cap_clock_regs[DecCtl].mask) | cap_clock_regs[DecCtl].value;
+    uint32_t got = UINT32_MAX;
+    if (c->io.read(c->io.ctx, Nt01CapTx, off, &got) || got != want)
+        return clock_fail(c, CapClkPreWrite, DecCtl, want, got, CapRegIo);
+    if (c->io.write(c->io.ctx, Nt01CapTx, off, want & ~DecMute))
+        return clock_fail(c, CapClkWrite, DecCtl, want & ~DecMute, UINT32_MAX, CapRegIo);
+    if (c->io.read(c->io.ctx, Nt01CapTx, off, &got) || got != (want & ~DecMute))
+        return clock_fail(c, CapClkPostWrite, DecCtl, want & ~DecMute, got, CapRegIo);
+    return 0;
 }
 
 int nt01_cap_clock_off(Nt01CapClock *c)
@@ -435,6 +480,11 @@ int nt01_cap_clock_off(Nt01CapClock *c)
         uint32_t check;
         if (io->read(io->ctx, macro, off, &check))
             return clock_fail(c, CapClkRestoreRead, i, c->saved[i], UINT32_MAX, CapRegRestore);
+        if (c->first && i == DecCtl && (check & DecClock) && !(check & DecMute)) {
+            const uint32_t muted = check | DecMute;
+            if (io->write(io->ctx, macro, off, muted) || io->read(io->ctx, macro, off, &check) || check != muted)
+                return clock_fail(c, CapClkRestoreVerify, i, muted, check, CapRegRestore);
+        }
         const uint32_t value = (check & ~mask) | (c->saved[i] & mask);
         if (value != check && io->write(io->ctx, macro, off, value))
             return clock_fail(c, CapClkRestoreWrite, i, value, UINT32_MAX, CapRegRestore);
@@ -444,7 +494,7 @@ int nt01_cap_clock_off(Nt01CapClock *c)
             return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], check, CapRegRestore);
         c->attempted &= ~bit;
     }
-    for (unsigned i = 0u; i < c->saved_count; ++i) {
+    for (unsigned i = c->first; i < c->saved_count; ++i) {
         uint32_t check;
         if (io->read(io->ctx, cap_clock_regs[i].macro, cap_clock_regs[i].offset, &check))
             return clock_fail(c, CapClkRestoreVerify, i, c->saved[i], UINT32_MAX, CapRegRestore);

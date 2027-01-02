@@ -39,10 +39,12 @@ typedef enum {
     Nt01SwrCmdIdMismatch = -56,
 } Nt01SwrCmdResult;
 
-/* No broadcast, paging, flushing or retries. A drained write is not a codec ACK.
- * The NT01 cold backend permits READ only; WRITE is exercised by host tests. */
+/* No broadcast, paging, flushing or retries. A drained write is not a codec ACK. */
 Nt01SwrCmdResult nt01_swr_cmd_byte(const Nt01SwrCmdIo *io, Nt01SwrCmdTrace *trace,
     uint8_t dev, uint8_t id, uint16_t reg, int is_write, uint8_t *data);
+/* The caller must exclusively own the link and verify both bank status bits. */
+Nt01SwrCmdResult nt01_swr_cmd_bank(const Nt01SwrCmdIo *io, Nt01SwrCmdTrace *trace,
+    unsigned bank, uint8_t frame);
 
 #ifdef __cplusplus
 }

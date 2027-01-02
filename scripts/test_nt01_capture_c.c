@@ -18,6 +18,8 @@ typedef struct {
     uint32_t fault_value;
     int fault_read_io;
     int restoring, refuse_restore;
+    Nt01CapPcm pcm;
+    int first_pcm;
 } Bus;
 
 static const struct { unsigned macro; uint32_t offset, initial, enabled; } clock_regs[] = {
@@ -71,7 +73,11 @@ static int clock_write(void *ctx, unsigned macro, uint32_t offset, uint32_t valu
     const unsigned i = clock_index(macro, offset);
     assert(b->write_count < sizeof(b->writes) / sizeof(b->writes[0]));
     b->writes[b->write_count++] = i;
-    if (!b->restoring) {
+    if (b->c.report.analog && offset == 0x400) {
+        const uint32_t old = b->regs[i];
+        if (b->restoring) assert(value == (old & 0x10 ? 0x83u : 0xb4u));
+        else assert(value == (old == 0x83u ? 0x93u : old == 0x93u ? 0xb4u : 0xa4u));
+    } else if (!b->restoring) {
         assert(!b->commands);
         const int pulse = i == 1 && b->write_count == 2;
         assert(value == (clock_regs[i].enabled | (pulse ? 2u : 0u)));
@@ -92,7 +98,11 @@ static int clock_step(void *ctx, uint64_t epoch, int enable, Nt01CapClockReport 
         if (b->votes < 3) { r->held = ++b->votes; return 1; }
         const Nt01CapClockIo io = {b, clock_read, clock_write};
         r->rc = b->c.report.tx_probe ? nt01_cap_clock_probe(&b->clock, &io) :
-                                     nt01_cap_clock_on(&b->clock, &io);
+                b->c.report.analog ? nt01_cap_clock_mic_on(&b->clock, &io) : nt01_cap_clock_on(&b->clock, &io);
+        if (b->c.report.analog && !r->rc) {
+            assert(b->regs[9] == 0xb4u);
+            r->rc = nt01_cap_clock_mic_unmute(&b->clock);
+        }
         r->failure = b->clock.failure;
         r->tx_pre = b->clock.tx_pre;
         r->tx_post = b->clock.tx_post;
@@ -130,6 +140,12 @@ static int sync_slot(void *ctx, uint32_t slot, uint32_t bytes, int cpu)
         assert(b->owned[slot] && b->owned[slot] == b->c.slots[slot].token);
         b->owned[slot] = 0u;
         b->sync_in++;
+        if (b->c.report.analog) {
+            const uint8_t pcm[NT01_AR_CAPTURE_PERIOD_BYTES] = {0, 0, 0, 0x80, 0xff, 0x7f, (uint8_t)(slot + 1u), 0};
+            const int first = slot == 0 && !b->first_pcm;
+            nt01_cap_pcm_period(&b->pcm, pcm, first);
+            b->first_pcm |= first;
+        }
     } else {
         assert(!b->owned[slot] && !b->c.slots[slot].token);
         b->sync_out++;
@@ -506,6 +522,36 @@ static void clocked_capture(void)
     assert(!b.votes && !b.c.report.clk.restored);
 }
 
+static void amic1_capture(void)
+{
+    Bus b = {0};
+    init_clock(&b);
+    begin(&b, 24, 1);
+    assert(b.c.report.intf == 4 && b.c.report.analog && b.c.report.clocked && !b.c.report.tx_probe);
+    advance(&b, CapRead);
+    assert(b.regs[9] == 0xa4u && b.regs[8] == 0x10u); /* CLK_EN set, mute clear; HPF default unchanged */
+    assert(!b.reg_reads[0] && !b.reg_reads[1] && !b.reg_reads[2]); /* VA owned by cold link */
+    for (unsigned i = 0; i < NT01_CAP_PERIODS; ++i) {
+        uint8_t p[84];
+        const unsigned n = reply(&b, (i < 2u ? i ^ 1u : i) % NT01_CAP_SLOTS, p);
+        b.ms += 10;
+        if (!i) {
+            assert(nt01_cap_receive(&b.c, p, n, b.ms, 5));
+            assert(!b.pcm.samples);
+        }
+        assert(nt01_cap_receive(&b.c, p, n, b.ms, 3));
+        if (i + 1 < NT01_CAP_PERIODS) tick(&b);
+    }
+    advance(&b, CapFinish);
+    const Nt01CapReport *r = &b.c.report;
+    assert(r->done == 100 && r->sent == 100 && r->span_ms == 990 && r->max_gap_ms == 10);
+    assert(r->rc == CapOk && r->clk.restored && !r->clk.held && !r->held && !r->blocked);
+    assert(b.pcm.samples == 48000 && b.pcm.nonzero == 300 && b.pcm.min == -32768 && b.pcm.max == 32767);
+    assert(b.pcm.peak == 32768 && b.pcm.sum == 342 && b.pcm.abs_sum == 6553942);
+    assert(b.pcm.first4[0] == 0 && b.pcm.first4[1] == -32768 && b.pcm.first4[2] == 32767 && b.pcm.first4[3] == 1);
+    puts("PASS AMIC1 DMA: 100/100 periods, 48000 S16LE samples, ordered first4 and verified TX rollback");
+}
+
 static void assert_clock_failure(const Bus *b, unsigned phase, unsigned i, uint32_t saved,
                                  uint32_t exp, uint32_t got)
 {
@@ -645,6 +691,7 @@ int main(void)
     isolation();
     ignored_packet();
     clocked_capture();
+    amic1_capture();
     clock_register_diagnostics();
     clock_snapshot_mode();
     puts("PASS capture: read-only TX snapshot, FREQ_MCLK zero/skip and gated rollback, DMA and ignored packets");

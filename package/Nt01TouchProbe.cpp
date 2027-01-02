@@ -1042,10 +1042,6 @@ bool ensureRunningFirmware(bool allowDownload, bool forceReload) {
               diag.event_buf, diag.reset_state[0], diag.reset_state[1], diag.crc_flags);
         if (rc == NT01_NVT_OK) {
             running = (nt01_nvt_read_fw_info(&gChip, gChip.event_buf, &info) == NT01_NVT_OK);
-            if (!running && nt01_nvt_read_fw_info(&gChip, altBuf, &info) == NT01_NVT_OK) {
-                gChip.event_buf = altBuf;
-                running = true;
-            }
         }
     }
     if (running) {
@@ -1066,8 +1062,13 @@ bool ensureRunningFirmware(bool allowDownload, bool forceReload) {
         IOLog("NT01 Touch: fw active buf=0x%06x ver=0x%02x proto=0x%02x state=0x%02x grid=%ux%u abs=%ux%u pid=0x%04x\n",
               gChip.event_buf, info.fw_ver, gFwProto, state, info.x_num, info.y_num,
               gFwAbsX, gFwAbsY, info.pid);
-    } else if (nt01_novatek_fw_size == 0u) {
-        IOLog("NT01 Touch: no running fw and novatek_ts_fw.bin not embedded yet\n");
+    } else {
+        gChip.event_buf = NT01_NVT_EVENT_BUF;
+        nt01_touch_fw_ver = 0u;
+        gFastSpiEvents = false;
+        if (nt01_novatek_fw_size == 0u) {
+            IOLog("NT01 Touch: no running fw and novatek_ts_fw.bin not embedded yet\n");
+        }
     }
     return running;
 }
@@ -1095,7 +1096,7 @@ bool touchFirmwareHealthy(void) {
     return wdt < 6u;
 }
 
-void recoverTouchController(const char *reason) {
+bool recoverTouchController(const char *reason) {
     gTouchRecoveries = gTouchRecoveries + 1u;
     IOLog("NT01 Touch: recovering controller (%s, count=%u)\n",
           reason ? reason : "?", static_cast<unsigned>(gTouchRecoveries));
@@ -1105,8 +1106,9 @@ void recoverTouchController(const char *reason) {
     }
     (void)nt01_nvt_write_byte(&gChip, NT01_NVT_SWRST_SIF, 0xAAu);
     IOSleep(15);
-    (void)ensureRunningFirmware(true, true);
+    const bool active = ensureRunningFirmware(true, true);
     setupIrqPin();
+    return active;
 }
 
 bool identifyController(void) {
@@ -1290,15 +1292,33 @@ void touchWorker(void *, wait_result_t) {
         native_touch_stage_done = 4u;
     }
 
+    if (nt01_novatek_fw_size >= NT01_TOUCH_FW_SIZE) {
+        for (unsigned retry = 0u; !fwActive && retry < 2u; ++retry) {
+            IOSleep(250);
+            fwActive = recoverTouchController("cold-boot");
+        }
+    }
     if (!fwActive) {
         if (gTouchSlot.dev) {
             IOSleep(1000);
             inspectAndPublishTouchDriver(gTouchSlot.dev);
         }
-        IOLog("NT01 Touch: stopping poll thread (controller firmware inactive)\n");
+        native_touch_error = NT01_NVT_ERR_FW;
+        IOLog("NT01 Touch: controller firmware inactive after boot recovery\n");
         nt01TouchDiagLog("no-fw");
-        thread_terminate(current_thread());
-        return;
+        if (nt01_novatek_fw_size < NT01_TOUCH_FW_SIZE) {
+            thread_terminate(current_thread());
+            return;
+        }
+        // After the boot retries, only touch the bus again on display wake.
+        bool wasAsleep = nt01_display_is_asleep();
+        while (!fwActive) {
+            IOSleep(250);
+            const bool asleep = nt01_display_is_asleep();
+            if (wasAsleep && !asleep) fwActive = recoverTouchController("display-wake");
+            wasAsleep = asleep;
+        }
+        native_touch_error = 0;
     }
 
     struct nt01_hid_contact prevContacts[NT01_HID_TOUCH_MAX_CONTACTS] = {};

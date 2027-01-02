@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* NT01 reversible VA SoundWire cold enumeration backend (no BOB1, no RPMh off, no DMA). */
+/* Reversible VA SoundWire cold link and opt-in AMIC1 route. No PMIC or DMA access. */
 #ifndef NT01_SWR_COLD_H
 #define NT01_SWR_COLD_H
 
@@ -90,6 +90,8 @@ typedef struct {
     uint64_t scp_adr; /* SCP_DEVID_0 in bits 7:0, matching the Qualcomm enumerator. */
     Nt01SwrCmdTrace cmd;
     Nt01SwrCmdResult cmd_result;
+    uint32_t saved_master[8]; /* mode 24 only */
+    uint8_t touched, exact_master;
 } Nt01SwrColdReport;
 
 typedef struct {
@@ -103,6 +105,20 @@ typedef struct {
 int nt01_swr_cold_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write);
 Nt01SwrColdResult nt01_swr_cold_read_id(const Nt01SwrColdIo *io, Nt01SwrColdReport *report);
 Nt01SwrColdResult nt01_swr_cold_run(const Nt01SwrColdIo *io, Nt01SwrColdReport *report);
+
+enum { Nt01SwrAmicRegs = 26 };
+typedef struct {
+    Nt01SwrColdReport cold;
+    uint32_t saved[Nt01SwrAmicRegs], attempted;
+    uint32_t stage, fault_reg;
+    int rc;
+    uint8_t bank, frame[2], bank_attempted, cmd_id, restored;
+} Nt01SwrAmic1;
+
+int nt01_swr_amic1_allows(Nt01SwrColdWindow window, uint32_t offset, int is_write);
+/* PRM votes must be held through _off, even after a partial start. */
+int nt01_swr_amic1_on(const Nt01SwrColdIo *io, Nt01SwrAmic1 *mic);
+int nt01_swr_amic1_off(const Nt01SwrColdIo *io, Nt01SwrAmic1 *mic);
 
 #ifdef __cplusplus
 }

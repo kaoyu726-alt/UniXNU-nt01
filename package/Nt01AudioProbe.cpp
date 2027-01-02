@@ -190,7 +190,7 @@ struct sysctl_oid gPrmTestOid, gPrmDiagOid, gSwrTestOid, gSwrDiagOid, gSwrColdTe
 enum : uint32_t {
     kDiagClocks = 1u, kDiagRelease = 2u, kDiagSwr = 3u, kDiagInProgress = 4u, kDiagSwrCold = 5u, kDiagSwrId = 6u,
     kDiagCapture3 = 7u, kDiagCapture4 = 8u, kDiagCaptureClock3 = 9u, kDiagCaptureClock4 = 10u,
-    kDiagCaptureTxProbe = 11u,
+    kDiagCaptureTxProbe = 11u, kDiagCaptureAmic1 = 12u,
 };
 struct PassiveSwrReport {
     uint32_t run, scanned;
@@ -785,8 +785,22 @@ Nt01CapReport gCapPublished;
 Nt01CapClock gCapClock;
 MmioMap gCapMacros[Nt01CapMacroCount];
 uint64_t gCapPrmDeadline;
-struct sysctl_oid gCapTestOid, gCapDiagOid;
+struct MicDiag {
+    Nt01CapReport cap;
+    Nt01CapPcm pcm;
+    uint64_t id;
+    uint32_t coldStage, stage, fault;
+    int rc;
+};
+Nt01SwrAmic1 gCapMic;
+Nt01CapPcm gCapPcm;
+bool gCapPcmFirst;
+uint64_t gCapMicUnmuteMs;
+MicDiag gMicPublished;
+struct sysctl_oid gCapTestOid, gCapDiagOid, gMicDiagOid;
 int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report);
+int captureMicOn(uint64_t epoch);
+int captureMicOff(bool accessible);
 
 uint32_t captureFsr() {
     if (!g.smmuOk || !g.smmu.va) return UINT32_MAX;
@@ -805,8 +819,13 @@ int captureSync(void *, uint32_t slot, uint32_t bytes, int forCpu) {
     auto *base = g.captureVa + slot * NT01_CAP_STRIDE;
     if (!forCpu) bzero(base, bytes);
     syncCaptureLines(base, bytes);
-    // Phase 2 verifies transport only, never copy or publish PCM.
     if (forCpu) {
+        // Only an accepted READ_DONE for mode 24 reaches the waveform accumulator.
+        if (gCapture.report.analog) {
+            const bool first = !gCapPcmFirst && slot == 0u;
+            nt01_cap_pcm_period(&gCapPcm, base, first);
+            gCapPcmFirst |= first;
+        }
         bzero(base, bytes);
         syncCaptureLines(base, bytes);
     }
@@ -831,9 +850,16 @@ void stepCapture(uint32_t request, bool ready, bool idle, uint64_t epoch) {
         const bool txProbe = request == kDiagCaptureTxProbe;
         const bool usable = ready && idle && g.smmuOk && (txProbe || (g.captureVa && g.graphsOpen)) &&
             !gPrm.lease.pending.token && !gPrm.lease.held && !g.smmuStageErr;
-        const uint32_t mode = txProbe ? 10u : request == kDiagCapture3 ? 3u : request == kDiagCapture4 ? 4u :
+        const uint32_t mode = request == kDiagCaptureAmic1 ? 24u : txProbe ? 10u :
+                              request == kDiagCapture3 ? 3u : request == kDiagCapture4 ? 4u :
                               request == kDiagCaptureClock3 ? 13u : 14u;
         nt01_cap_begin(&gCapture, &io, nowMs(), epoch, mode, g.handle, usable);
+        if (gCapture.report.analog) {
+            gCapMic = {};
+            gCapPcm = {};
+            gCapPcmFirst = false;
+            gCapMicUnmuteMs = 0;
+        }
         if (gCapture.report.active && gCapture.report.clocked) {
             gCapClock = {};
             gPrm.epoch = epoch;
@@ -842,6 +868,9 @@ void stepCapture(uint32_t request, bool ready, bool idle, uint64_t epoch) {
     nt01_cap_tick(&gCapture, nowMs(), epoch, captureFsr(), !idle || !ready);
     IOLockLock(g.stateLock);
     gCapPublished = gCapture.report;
+    if (gCapture.report.analog)
+        gMicPublished = {gCapture.report, gCapPcm, gCapMic.cold.scp_adr, gCapMic.cold.stage,
+                         gCapMic.stage, gCapMic.fault_reg, gCapMic.rc};
     IOLockUnlock(g.stateLock);
     // Fence diagnostics after an unresolved clock transaction. Playback is not fenced.
     if (!gCapture.report.active && !gCapture.report.clk.held && !gCapture.report.clk.pending)
@@ -1051,10 +1080,12 @@ int captureClockWrite(void *, unsigned macro, uint32_t offset, uint32_t value) {
 
 int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report) {
     Nt01PrmLease &lease = gPrm.lease;
+    const bool analog = gCapture.report.analog;
     const auto result = [&] (int rc) {
         report->held = lease.held;
         report->pending = lease.pending.token;
-        report->restored = gCapClock.restored;
+        report->restored = analog ? gCapMic.restored && (gCapClock.restored || !gCapClock.saved_count) :
+                                   gCapClock.restored;
         report->failure = gCapClock.failure;
         report->tx_pre = gCapClock.tx_pre;
         report->tx_post = gCapClock.tx_post;
@@ -1064,6 +1095,7 @@ int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report)
     if (epoch != nt01_adsp_channel_epoch(g.chan)) {
         // The lease is no longer proof that MMIO is accessible. Quarantine it.
         for (auto &m : gCapMacros) { if (m.map) m.map->release(); m = {}; }
+        if (analog) (void)captureMicOff(false);
         return result(lease.held || lease.pending.token ? kPrmLinkChanged : 0);
     }
     if (lease.pending.token) {
@@ -1077,18 +1109,37 @@ int captureClock(void *, uint64_t epoch, int enable, Nt01CapClockReport *report)
         if (rc != Nt01PrmOk && (enable || !acquiring || rc != Nt01PrmDspRejected)) return result(rc);
     }
     if (enable && lease.held == Nt01PrmVoteCount) {
-        if (!mapMmio(gCapMacros[Nt01CapVa], nt01_mic_board.va_macro_pa, 0x1000u) ||
+        if (analog) {
+            if (gCapMicUnmuteMs) {
+                if (nowMs() < gCapMicUnmuteMs) return result(1);
+                const int rc = nt01_cap_clock_mic_unmute(&gCapClock);
+                return result(rc ? -32 + rc : 0);
+            }
+            const int rc = captureMicOn(epoch);
+            if (rc) return result(rc);
+        }
+        if ((!analog && !mapMmio(gCapMacros[Nt01CapVa], nt01_mic_board.va_macro_pa, 0x1000u)) ||
             !mapMmio(gCapMacros[Nt01CapTx], nt01_mic_board.tx_macro_pa, 0x1000u)) return result(-33);
         const Nt01CapClockIo io = {nullptr, captureClockRead, captureClockWrite};
         const int rc = gCapture.report.tx_probe ? nt01_cap_clock_probe(&gCapClock, &io) :
-                                                   nt01_cap_clock_on(&gCapClock, &io);
+                 analog ? nt01_cap_clock_mic_on(&gCapClock, &io) : nt01_cap_clock_on(&gCapClock, &io);
+        if (analog && !rc) {
+            gCapMicUnmuteMs = nowMs() + 100u;  // lpass-tx-macro.c AMIC unmute delay
+            return result(1);
+        }
         return result(rc ? -32 + rc : 0);
     }
+    int txRc = 0;
     if (!enable && (gCapMacros[Nt01CapVa].map || gCapMacros[Nt01CapTx].map)) {
-        const int rc = nt01_cap_clock_off(&gCapClock);
+        txRc = nt01_cap_clock_off(&gCapClock);
         for (auto &m : gCapMacros) { if (m.map) m.map->release(); m = {}; }
-        if (rc) return result(-32 + rc);  // Keep dependencies held if rollback was not verified.
     }
+    if (!enable && analog) {
+        const int rc = captureMicOff(true);
+        if (rc) return result(rc);
+        if (gCapture.report.held) return result(CapClockError);
+    }
+    if (txRc) return result(-32 + txRc); // Keep dependencies held if rollback was not verified.
     const Nt01PrmIo io = {nullptr, kPrmPort, capturePrmEnqueue};
     const int rc = nt01_prm_step(&lease, &io, enable);
     if (rc == Nt01PrmPending) return result(1);
@@ -1153,6 +1204,7 @@ void runSwrSurvey(PassiveSwrReport &p, uint64_t epoch) {
 struct ColdSwrWindows {
     MmioMap view[Nt01SwrColdWindowCount];
     uint64_t epoch;
+    bool analog;
 };
 
 bool coldEpochValid(const ColdSwrWindows &s) {
@@ -1183,8 +1235,9 @@ volatile uint32_t *coldMapWindow(ColdSwrWindows &s, Nt01SwrColdWindow window, ui
 }
 
 int coldRead32(void *ctx, Nt01SwrColdWindow window, uint32_t offset, uint32_t *out) {
-    if (!out || !nt01_swr_cold_allows(window, offset, 0)) return -1;
     auto &s = *static_cast<ColdSwrWindows *>(ctx);
+    if (!out || !(s.analog ? nt01_swr_amic1_allows(window, offset, 0) :
+                            nt01_swr_cold_allows(window, offset, 0))) return -1;
     if (!coldEpochValid(s)) return -1;
     volatile uint32_t *va = coldMapWindow(s, window, offset);
     if (!va || !coldEpochValid(s)) return -1;
@@ -1195,8 +1248,9 @@ int coldRead32(void *ctx, Nt01SwrColdWindow window, uint32_t offset, uint32_t *o
 }
 
 int coldWrite32(void *ctx, Nt01SwrColdWindow window, uint32_t offset, uint32_t value) {
-    if (!nt01_swr_cold_allows(window, offset, 1)) return -1;
     auto &s = *static_cast<ColdSwrWindows *>(ctx);
+    if (!(s.analog ? nt01_swr_amic1_allows(window, offset, 1) :
+                     nt01_swr_cold_allows(window, offset, 1))) return -1;
     if (!coldEpochValid(s)) return -1;
     volatile uint32_t *va = coldMapWindow(s, window, offset);
     if (!va || !coldEpochValid(s)) return -1;
@@ -1207,6 +1261,26 @@ int coldWrite32(void *ctx, Nt01SwrColdWindow window, uint32_t offset, uint32_t v
 
 void coldDelayUs(void *, uint32_t us) { IODelay(us); }
 void coldSleepMs(void *, uint32_t ms) { IOSleep(ms); }
+
+ColdSwrWindows gCapMicWindows;
+const Nt01SwrColdIo gCapMicIo = {&gCapMicWindows, coldRead32, coldWrite32, coldDelayUs, coldSleepMs};
+
+int captureMicOn(uint64_t epoch) {
+    // No RPMh/PMIC transactions: L15B/L3C must already be up and BOB1 is not touched.
+    if (__atomic_load_n(&nt01_wifi_stats[6], __ATOMIC_ACQUIRE) < 7u)
+        return (gCapMic.rc = Nt01SwrColdRailsUnready);
+    gCapMicWindows.epoch = epoch;
+    gCapMicWindows.analog = true;
+    return nt01_swr_amic1_on(&gCapMicIo, &gCapMic);
+}
+
+int captureMicOff(bool accessible) {
+    if (!gCapMicWindows.epoch) return 0;
+    const int rc = accessible ? nt01_swr_amic1_off(&gCapMicIo, &gCapMic) : kPrmLinkChanged;
+    for (auto &w : gCapMicWindows.view) if (w.map) w.map->release();
+    gCapMicWindows = {};
+    return rc;
+}
 
 void runSwrCold(ColdSwrReport &c, uint64_t epoch, bool readId) {
     // Shared rails L15B/L3C are kept powered by Wi-Fi/USB; never vote them off here.
@@ -1233,7 +1307,7 @@ void stepPrmDiagnostic(uint32_t mode) {
         !__atomic_load_n(&g.toneSel, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g.wantReprobe, __ATOMIC_ACQUIRE);
     if (requested == kDiagCapture3 || requested == kDiagCapture4 ||
-        requested == kDiagCaptureTxProbe ||
+        requested == kDiagCaptureTxProbe || requested == kDiagCaptureAmic1 ||
         requested == kDiagCaptureClock3 || requested == kDiagCaptureClock4) {
         drainRxNow();
         stepCapture(requested, ready, idle, epoch);
@@ -2019,7 +2093,7 @@ int capTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int val = 0;
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr || !val) return err;
-    if (val != 3 && val != 4 && val != 10 && val != 13 && val != 14) return EINVAL;
+    if (val != 3 && val != 4 && val != 10 && val != 13 && val != 14 && val != 24) return EINVAL;
     if (!g.stateLock) return ENXIO;
     IOLockLock(g.stateLock);
     const bool blocked = gCapPublished.blocked != 0u;
@@ -2027,7 +2101,7 @@ int capTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     if (blocked) return EIO;
     return queueDiagnostic(val == 3 ? kDiagCapture3 : val == 4 ? kDiagCapture4 :
                            val == 10 ? kDiagCaptureTxProbe :
-                           val == 13 ? kDiagCaptureClock3 : kDiagCaptureClock4);
+                           val == 13 ? kDiagCaptureClock3 : val == 14 ? kDiagCaptureClock4 : kDiagCaptureAmic1);
 }
 
 int capDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -2060,6 +2134,32 @@ int capDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
              r.tx_probe, pre.valid, post.valid,
              pre.words[0], pre.words[1], pre.words[2], pre.words[3], pre.words[4], pre.words[5], pre.words[6],
              post.words[0], post.words[1], post.words[2], post.words[3], post.words[4], post.words[5], post.words[6]);
+    if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return ENOSPC;
+    return SYSCTL_OUT(req, buf, static_cast<size_t>(len) + 1u);
+}
+
+int micDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    MicDiag r{};
+    if (g.stateLock) {
+        IOLockLock(g.stateLock);
+        r = gMicPublished;
+        IOLockUnlock(g.stateLock);
+    }
+    const auto &p = r.pcm;
+    const auto &c = r.cap;
+    const int dc = p.samples ? static_cast<int>(1000 * p.sum / p.samples) : 0;
+    const unsigned dcAbs = static_cast<unsigned>(dc < 0 ? -dc : dc);
+    const unsigned mean = p.samples ? static_cast<unsigned>(1000 * p.abs_sum / p.samples) : 0u;
+    const unsigned complete = !c.active && !c.rc && c.done == NT01_CAP_PERIODS && p.samples == NT01_AR_RATE;
+    char buf[512];
+    const int len = snprintf(buf, sizeof(buf),
+        "scope=amic1 bob1=untouched run=%u active=%u intf=%u rc=%d clk_rc=%d cold=%u swr=%u/%d fault=%04x "
+        "id=%012llx complete=%u restored=%u held=%x/%u pending=%08x blocked=%u "
+        "samples=%u nonzero=%u min=%d max=%d peak=%u dc_mean=%s%u.%03u abs_mean=%u.%03u first4=%d,%d,%d,%d",
+        c.run, c.active, c.intf, c.rc, c.clk.rc, r.coldStage, r.stage, r.rc, r.fault,
+        static_cast<unsigned long long>(r.id), complete, c.clk.restored, c.held, c.clk.held, c.clk.pending, c.blocked,
+        p.samples, p.nonzero, p.min, p.max, p.peak, dc < 0 ? "-" : "", dcAbs / 1000u, dcAbs % 1000u,
+        mean / 1000u, mean % 1000u, p.first4[0], p.first4[1], p.first4[2], p.first4[3]);
     if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return ENOSPC;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(len) + 1u);
 }
@@ -2228,10 +2328,12 @@ void registerAudioSysctls() {
     gReprobeOid.oid_descr = "Write 1 to re-run AW882xx read-only probe / ACF init asynchronously";
     gReprobeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gReprobeOid);
-    registerLpassSysctl(gCapTestOid, "nt01_cap_test", "RXTX DMA: 3/4 unclocked, 13/14 clocked; 10 TX snapshot",
+    registerLpassSysctl(gCapTestOid, "nt01_cap_test", "RXTX DMA: 3/4 unclocked, 13/14 clocked; 10 TX snapshot; 24 AMIC1",
                       CTLTYPE_INT | CTLFLAG_RW, "I", capTestSysctl);
-    registerLpassSysctl(gCapDiagOid, "nt01_cap_diag", "Capture transport, no analog input or user PCM",
+    registerLpassSysctl(gCapDiagOid, "nt01_cap_diag", "Capture transport and clock lifecycle",
                       CTLTYPE_STRING | CTLFLAG_RD, "A", capDiagSysctl);
+    registerLpassSysctl(gMicDiagOid, "nt01_mic_diag", "AMIC1 waveform and rollback results",
+                      CTLTYPE_STRING | CTLFLAG_RD, "A", micDiagSysctl);
     registerLpassSysctl(gPrmTestOid, "nt01_lpass_probe", "LPASS: 1 vote then release, 2 retry known cleanup",
                       CTLTYPE_INT | CTLFLAG_RW, "I", lpassTestSysctl);
     registerLpassSysctl(gPrmDiagOid, "nt01_lpass_diag", "LPASS PRM diagnostic vote results",

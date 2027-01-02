@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* One-shot ADSP transport diagnostic. Owned exclusively by the audio worker. */
+/* One-shot ADSP transport and AMIC1 diagnostics. Audio worker ownership. */
 #ifndef NT01_CAPTURE_H
 #define NT01_CAPTURE_H
 
@@ -70,10 +70,18 @@ typedef struct {
     uint32_t handle, sent, done, flight, high_water, last_bytes, ignored, fsr, blocked;
     uint32_t elapsed_ms, span_ms, max_gap_ms, ack_mask, held, cancelled;
     uint32_t ign_stage, ign_len, ign_src, ign_op, ign_w0; /* first ignored; w0 = payload word 0 */
-    uint32_t clocked, tx_probe;
+    uint32_t clocked, tx_probe, analog;
     Nt01CapClockReport clk;
     int rc;
 } Nt01CapReport;
+
+typedef struct {
+    uint32_t samples, nonzero, peak;
+    int32_t min, max, first4[4];
+    int64_t sum, abs_sum;
+} Nt01CapPcm;
+
+void nt01_cap_pcm_period(Nt01CapPcm *stats, const uint8_t *pcm, int first);
 
 typedef struct {
     Nt01CapReport report;
@@ -99,7 +107,7 @@ typedef struct {
 } Nt01CapClockIo;
 typedef struct {
     Nt01CapClockIo io;
-    uint32_t saved[Nt01CapClockRegs], attempted, saved_count, restored;
+    uint32_t saved[Nt01CapClockRegs], attempted, first, saved_count, restored;
     Nt01CapClockFailure failure;
     Nt01CapTxSample tx_pre, tx_post;
 } Nt01CapClock;
@@ -108,6 +116,9 @@ typedef struct {
  * No reset/SWR/analog operations; leave the PGA digitally muted. Restore before
  * releasing votes, including after a partial start. */
 int nt01_cap_clock_on(Nt01CapClock *c, const Nt01CapClockIo *io);
+/* Cold SoundWire already owns VA fsgen; start TX muted, then unmute after settling. */
+int nt01_cap_clock_mic_on(Nt01CapClock *c, const Nt01CapClockIo *io);
+int nt01_cap_clock_mic_unmute(Nt01CapClock *c);
 /* Sample TX with VA fsgen off/on; only the three VA words can be written. */
 int nt01_cap_clock_probe(Nt01CapClock *c, const Nt01CapClockIo *io);
 int nt01_cap_clock_off(Nt01CapClock *c);

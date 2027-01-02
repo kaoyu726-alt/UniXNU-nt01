@@ -123,6 +123,8 @@ jobs:
           /tmp/test_nt01_swr_cold_c
           cc -std=c11 -Wall -Wextra -Werror -I device/package device/scripts/test_nt01_capture_c.c device/package/Nt01Capture.c device/package/Nt01AudioReach.c -o /tmp/test_nt01_capture_c
           /tmp/test_nt01_capture_c
+          cc -std=c11 -Wall -Wextra -Werror -I device/package device/scripts/test_nt01_novatek_c.c device/package/Nt01Novatek.c -o /tmp/test_nt01_novatek_c
+          /tmp/test_nt01_novatek_c
           python3 UniXNU/scripts/porting-record.py check --device device
           dtc -I dts -O dtb -i UniXNU-sm8550-common/dts -o /tmp/nt01.dtb device/dts/nt01.dts
           ls -lh /tmp/nt01.dtb

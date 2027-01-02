@@ -49,3 +49,17 @@ Nt01SwrCmdResult nt01_swr_cmd_byte(const Nt01SwrCmdIo *io, Nt01SwrCmdTrace *t,
     if (rc == Nt01SwrCmdOk) *data = (uint8_t)t->reply;
     return rc;
 }
+
+Nt01SwrCmdResult nt01_swr_cmd_bank(const Nt01SwrCmdIo *io, Nt01SwrCmdTrace *t,
+    unsigned bank, uint8_t frame)
+{
+    if (!io || !io->read32 || !io->write32 || !io->delay_us || !t || bank > 1u)
+        return Nt01SwrCmdInvalid;
+    /* vendor-swr.c: enable_bank_switch uses both broadcast device and special command ID. */
+    *t = (Nt01SwrCmdTrace){ .command = ((uint32_t)frame << 24) | 0x00ff0060u | (bank << 4) };
+    Nt01SwrCmdResult rc = wait_fifo(io, t, 0);
+    if (rc != Nt01SwrCmdOk) return rc;
+    if (io->write32(io->ctx, NT01_SWR_CMD_WRITE, t->command)) return Nt01SwrCmdIoFailed;
+    io->delay_us(io->ctx, 250u);
+    return wait_fifo(io, t, 0);
+}

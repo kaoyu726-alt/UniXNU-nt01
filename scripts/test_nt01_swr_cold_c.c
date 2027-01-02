@@ -28,6 +28,10 @@ typedef struct {
     enum { Good, Busy, Stale, Timeout, WrongTag, WrongByte, CmdError, PopError,
            Detached, RestoreError, ExtraReply } fault;
     unsigned commands, pops, polls, pending, delays;
+    int analog;
+    unsigned bank, codec_writes, switches, fail_write, no_switch, drop_restore;
+    uint32_t reply, regs[0x1300 / 4];
+    uint8_t codec[0x3500], read_codec[0x3500];
 } MockBus;
 
 static int lpi_idx(uint32_t off)
@@ -80,7 +84,7 @@ static int mock_read(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t *val
         case NT01_SWR_COLD_M_ENUMERATOR_CFG: *val = m->enum_cfg; return 0;
         case NT01_SWR_COLD_M_MCP_FRAME_CTRL_BANK0: *val = m->mcp_frame; return 0;
         case NT01_SWR_COLD_M_MCP_CFG: *val = m->mcp_cfg; return 0;
-        case NT01_SWR_COLD_M_MCP_STATUS: *val = 0u; return 0;
+        case NT01_SWR_COLD_M_MCP_STATUS: *val = m->bank; return 0;
         case NT01_SWR_COLD_M_MCP_SLV_STATUS:
             *val = m->force_no_slave ? 0u : m->slv_status;
             return 0;
@@ -88,7 +92,7 @@ static int mock_read(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t *val
             *val = m->fault == CmdError && m->commands ? 0x86u : 6u;
             return 0;
         case 0x5050u:
-            assert(++m->polls <= 64u);
+            assert(++m->polls <= (m->analog ? 2048u : 64u));
             if (m->fault == Busy) *val = 1u << 8u;
             else if (m->fault == Stale) *val = 1u << 16u;
             else if (m->pending && m->fault == ExtraReply) *val = 2u << 16u;
@@ -96,6 +100,13 @@ static int mock_read(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t *val
             return 0;
         case 0x5040u: {
             static const uint8_t wire[6] = {0x23, 0x02, 0x17, 0x01, 0x0e, 0x00};
+            if (m->analog) {
+                assert(m->pending);
+                *val = m->reply;
+                m->pops++;
+                m->pending = 0;
+                return 0;
+            }
             assert(m->pending && m->pops < 6u);
             if (m->fault == PopError) return -1;
             *val = (m->commands << 8u) | wire[m->pops++];
@@ -118,6 +129,10 @@ static int mock_read(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t *val
                 unsigned num = rel / NT01_MIC_SWR_ID_STRIDE;
                 uint64_t id = m->dev_id[num];
                 *val = (rel & 4u) ? (uint32_t)(id >> 32u) : (uint32_t)(id & 0xffffffffu);
+                return 0;
+            }
+            if (m->analog && off < sizeof(m->regs) && nt01_swr_amic1_allows(w, off, 0)) {
+                *val = m->regs[off / 4u];
                 return 0;
             }
             return -1;
@@ -155,11 +170,38 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
         if ((m->va[2] & 3u) != 1u) return -1;
         switch (off) {
         case 0x5024u:
+            if (m->analog) {
+                const unsigned reg = val & 0xffffu;
+                assert(!m->pending && !m->intr_cpu_en && m->clk_ctrl && reg < sizeof(m->codec));
+                assert((val >> 20u) == 0x11u);
+                m->read_codec[reg] = 1;
+                m->reply = (((val >> 16u) & 0xfu) << 8u) |
+                           (reg == 0x44u ? m->bank << 6u : m->codec[reg]);
+                ++m->commands;
+                m->pending = 1u;
+                return 0;
+            }
             assert(!m->pending && m->commands < 6u && !m->intr_cpu_en && m->clk_ctrl);
             assert(val == 0x01110050u + m->commands * 0x10001u);
             ++m->commands;
             m->pending = 1u;
             return 0;
+        case 0x5020u: {
+            assert(m->analog && m->pops >= 6u && !m->pending && m->clk_ctrl && !m->intr_cpu_en);
+            const unsigned reg = val & 0xffffu;
+            assert(reg < sizeof(m->codec) && m->read_codec[reg]);
+            if (((val >> 16u) & 0xffu) == 0xffu) {
+                assert(reg == 0x60u || reg == 0x70u);
+                m->switches++;
+                if (!m->no_switch) m->bank = (reg >> 4u) & 1u;
+            } else {
+                assert(((val >> 20u) & 0xfu) == 1u && ((val >> 16u) & 0xfu) < 15u);
+                ++m->codec_writes;
+            }
+            if (!(m->drop_restore && reg == 0x3022u && val >> 24u == 0x10u))
+                m->codec[reg] = (uint8_t)(val >> 24u);
+            return (m->fail_write && m->codec_writes == m->fail_write) ? -1 : 0;
+        }
         case NT01_SWR_COLD_M_COMP_CFG: m->comp_cfg = val; return 0;
         case NT01_SWR_COLD_M_COMP_SW_RESET: return 0;
         case NT01_SWR_COLD_M_LINK_MANAGER_EE: m->link_mgr = val; return 0;
@@ -173,7 +215,12 @@ static int mock_write(void *ctx, Nt01SwrColdWindow w, uint32_t off, uint32_t val
             return 0;
         case NT01_SWR_COLD_M_V2_INTR_CLEAR: return 0;
         case NT01_SWR_COLD_M_V2_CLK_CTRL: m->clk_ctrl = val; return 0;
-        default: return -1;
+        default:
+            if (m->analog && off < sizeof(m->regs) && nt01_swr_amic1_allows(w, off, 1)) {
+                m->regs[off / 4u] = val;
+                return 0;
+            }
+            return -1;
         }
     }
     return -1;
@@ -219,6 +266,56 @@ static MockBus measured_bus(void)
     m.slv_status = 4u;
     m.dev_id[1] = m.dev_id[3];
     return m;
+}
+
+static MockBus amic_bus(void)
+{
+    MockBus m = measured_bus();
+    m.analog = 1;
+    m.mcp_frame = 0x08u;  /* pre-cold state, separate from frame0 after startup */
+    m.cmd_fifo_cfg = 7u;
+    m.mcp_cfg = 0x1234u;
+    m.codec[0x60] = 0x0fu;
+    m.codec[0x3022] = 0x10u;
+    m.codec[0x3127] = 0x2cu;
+    for (unsigned i = 0; i < 6u; ++i) m.codec[0x50u + i] = (uint8_t)(m.dev_id[1] >> (i * 8u));
+    return m;
+}
+
+static void test_amic1(void)
+{
+    assert(!nt01_swr_cold_allows(Nt01SwrColdMaster, NT01_SWR_CMD_WRITE, 1));
+    assert(nt01_swr_amic1_allows(Nt01SwrColdMaster, NT01_SWR_CMD_WRITE, 1));
+    assert(!nt01_swr_amic1_allows(Nt01SwrColdMaster, 0x1324u, 1));
+    assert(!nt01_swr_amic1_allows(Nt01SwrColdLpi, 0x3000u, 1));
+    for (unsigned scenario = 0; scenario < 5u; ++scenario) {
+        MockBus m = amic_bus();
+        if (scenario == 1) m.codec[0x55] = 1;  /* direct ID mismatch: no codec writes */
+        if (scenario == 2) m.fail_write = 10; /* possibly-executed bias write */
+        if (scenario == 3) m.no_switch = 1;   /* FIFO drains but bank didn't change */
+        if (scenario == 4) m.drop_restore = 1;
+        const MockBus before = m;
+        const Nt01SwrColdIo io = {&m, mock_read, mock_write, mock_delay, mock_sleep};
+        Nt01SwrAmic1 mic = {0};
+        const int rc = nt01_swr_amic1_on(&io, &mic);
+        if (scenario == 0 || scenario == 4) {
+            assert(!rc && mic.stage == 5 && !mic.restored && m.bank == 1 && m.switches == 1);
+            assert(m.codec[0x3022] == 0x5e && m.codec[0x3127] == 0x29 && m.codec[0x3410] == 5);
+            assert(m.codec[0x3405] == 0x10 && m.codec[0x130] == 1 && m.codec[0x138] == 1);
+            assert(m.regs[0x1264 / 4] == 0x01000001 && m.regs[0x1268 / 4] == 1);
+            assert(m.regs[0x105c / 4] == 0x2010f);
+        } else {
+            assert(rc < 0);
+            if (scenario == 1) assert(!m.codec_writes && !m.switches);
+        }
+        assert(nt01_swr_amic1_off(&io, &mic) == (scenario == 3 || scenario == 4 ? Nt01SwrColdRestoreFailed : 0));
+        assert(mic.restored == (scenario < 3u));
+        assert(!memcmp(m.regs, before.regs, sizeof(m.regs)));
+        if (scenario < 3u) assert(!memcmp(m.codec, before.codec, sizeof(m.codec)));
+        assert(!m.bank && m.mcp_frame == before.mcp_frame && m.mcp_cfg == before.mcp_cfg &&
+               m.cmd_fifo_cfg == before.cmd_fifo_cfg);
+        assert_restored(&m);
+    }
 }
 
 /* Exercise the dormant write branch against an independent bus. No live
@@ -387,6 +484,8 @@ int main(void)
     }
 
     test_fifo();
+    test_amic1();
+    puts("PASS AMIC1 SoundWire: 5 cases (success, identity mismatch, partial write, bank timeout, restore mismatch)");
     printf("PASS test_nt01_swr_cold_c (cold enumeration, SCP FIFO, faults and rollback)\n");
     return 0;
 }
